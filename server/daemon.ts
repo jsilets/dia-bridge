@@ -11,24 +11,114 @@ const conns = new Set<Conn>();
 const pending = new Map<number, { resolve(v: any): void; reject(e: Error): void; timer: Timer }>();
 let seq = 0;
 
-function primary(): Conn | undefined {
+function newest(): Conn[] {
   // The newest extension version wins, so the research copy and the real one can both be loaded.
-  return [...conns].sort((a, b) => b.version.localeCompare(a.version, undefined, { numeric: true }))[0];
+  // Dia loads the real one in every profile, so several connections can share that version.
+  const all = [...conns];
+  const top = all.map(c => c.version).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0];
+  return all.filter(c => c.version === top);
+}
+
+function send(c: Conn, cmd: string, arg: unknown, timeoutMs: number): Promise<any> {
+  const id = ++seq;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`extension timed out on ${cmd}`)); }, timeoutMs);
+    pending.set(id, { resolve, reject, timer });
+    c.ws.send(JSON.stringify({ id, cmd, arg }));
+  });
+}
+
+// Which profile's connection owns a tab or a group. Chromium tab and group ids are unique across
+// the profiles of one browser, so one map per kind is enough.
+const tabOwner = new Map<number, Conn>();
+const groupOwner = new Map<number, Conn>();
+const windowOwner = new Map<number, Conn>();
+const MERGED = new Set(["tabs.query", "tabGroups.query", "windows.getAll"]);
+
+function learn(c: Conn, path: string, res: any) {
+  const items = Array.isArray(res) ? res : res && typeof res === "object" ? [res] : [];
+  for (const it of items) {
+    if (path.startsWith("tabs.") && typeof it.id === "number") tabOwner.set(it.id, c);
+    if (typeof it.windowId === "number") windowOwner.set(it.windowId, c);
+    if (path.startsWith("windows.") && typeof it.id === "number") windowOwner.set(it.id, c);
+    if (path.startsWith("tabs.") && typeof it.groupId === "number" && it.groupId >= 0) groupOwner.set(it.groupId, c);
+    if (path.startsWith("tabGroups.") && typeof it.id === "number") groupOwner.set(it.id, c);
+  }
+  if (path === "tabs.group" && typeof res === "number") groupOwner.set(res, c);
+}
+
+function tabIdsOf(cmd: string, arg: any): number[] {
+  if (cmd === "attach" || cmd === "detach") return typeof arg === "number" ? [arg] : [];
+  if (cmd === "cdp") return typeof arg?.[0] === "number" ? [arg[0]] : [];
+  if (cmd !== "call") return [];
+  const [path, args] = arg as [string, any[]];
+  if (!path.startsWith("tabs.")) return [];
+  const a = args?.[0];
+  if (typeof a === "number") return [a];
+  if (Array.isArray(a)) return a.filter(x => typeof x === "number");
+  if (a && Array.isArray(a.tabIds)) return a.tabIds;
+  if (a && typeof a.tabIds === "number") return [a.tabIds];
+  return [];
+}
+
+function groupIdOf(cmd: string, arg: any): number | undefined {
+  if (cmd !== "call") return;
+  const [path, args] = arg as [string, any[]];
+  if (path.startsWith("tabGroups.") && typeof args?.[0] === "number") return args[0];
+  if (path === "tabs.group" && typeof args?.[0]?.groupId === "number") return args[0].groupId;
+}
+
+async function ownerOfTab(cs: Conn[], tabId: number): Promise<Conn | undefined> {
+  const known = tabOwner.get(tabId);
+  if (known && cs.includes(known)) return known;
+  const found = await Promise.all(cs.map(c => send(c, "call", ["tabs.get", [tabId]], 5000).then(t => (learn(c, "tabs.get", t), c), () => undefined)));
+  return found.find(Boolean);
+}
+
+// The profile the user works in: the one with the focused window, else the one with the most tabs.
+async function preferred(cs: Conn[]): Promise<Conn> {
+  const seen = await Promise.all(cs.map(async c => {
+    const [wins, tabs] = await Promise.all([
+      send(c, "call", ["windows.getAll", [{}]], 5000).catch(() => []),
+      send(c, "call", ["tabs.query", [{}]], 5000).catch(() => []),
+    ]);
+    learn(c, "tabs.query", tabs);
+    return { c, focused: (wins as any[]).some(w => w.focused), tabs: (tabs as any[]).length };
+  }));
+  seen.sort((a, b) => Number(b.focused) - Number(a.focused) || b.tabs - a.tabs);
+  return seen[0].c;
+}
+
+async function route(cmd: string, arg: any, timeoutMs: number): Promise<any> {
+  const cs = newest();
+  if (!cs.length) throw new Error("The dia-bridge extension is not connected. Is Dia open, and is the extension loaded?");
+  const path = cmd === "call" ? (arg as [string, any[]])[0] : "";
+  if (cs.length === 1) { const res = await send(cs[0], cmd, arg, timeoutMs); learn(cs[0], path, res); return res; }
+  const q = cmd === "call" ? (arg as [string, any[]])[1]?.[0] : undefined;
+  const current = path === "tabs.query" && (q?.lastFocusedWindow || q?.currentWindow);
+  if (MERGED.has(path) && !current) {
+    const parts = await Promise.all(cs.map(c => send(c, cmd, arg, timeoutMs).then(r => (learn(c, path, r), r as any[]), () => [] as any[])));
+    return parts.flat();
+  }
+  let c: Conn | undefined;
+  const tabIds = tabIdsOf(cmd, arg);
+  if (tabIds.length) c = await ownerOfTab(cs, tabIds[0]);
+  const gid = groupIdOf(cmd, arg);
+  if (!c && gid !== undefined) {
+    if (!groupOwner.has(gid)) await route("call", ["tabGroups.query", [{}]], 5000);
+    c = groupOwner.get(gid);
+  }
+  if (!c && path === "tabs.create" && typeof q?.windowId === "number") c = windowOwner.get(q.windowId);
+  if (!c) c = await preferred(cs);
+  const res = await send(c, cmd, arg, timeoutMs);
+  learn(c, path, res);
+  return res;
 }
 
 const ext: Ext = {
   connected: () => conns.size > 0,
-  info: () => { const p = primary(); return p ? { version: p.version, id: p.id, connections: conns.size } : null; },
-  call(cmd, arg, timeoutMs = 30000) {
-    const c = primary();
-    if (!c) return Promise.reject(new Error("The dia-bridge extension is not connected. Is Dia open, and is the extension loaded?"));
-    const id = ++seq;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { pending.delete(id); reject(new Error(`extension timed out on ${cmd}`)); }, timeoutMs);
-      pending.set(id, { resolve, reject, timer });
-      c.ws.send(JSON.stringify({ id, cmd, arg }));
-    });
-  },
+  info: () => { const cs = newest(); return cs.length ? { version: cs[0].version, id: cs[0].id, connections: conns.size, profiles: cs.length } : null; },
+  call: (cmd, arg, timeoutMs = 30000) => route(cmd, arg, timeoutMs),
 };
 
 const esc = (s: string) => s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
@@ -75,7 +165,11 @@ Bun.serve({
       clearTimeout(p.timer);
       msg.ok ? p.resolve(msg.res) : p.reject(new Error(msg.err));
     },
-    close(ws) { conns.delete((ws as any).conn); },
+    close(ws) {
+      const c: Conn = (ws as any).conn;
+      conns.delete(c);
+      for (const m of [tabOwner, groupOwner, windowOwner]) for (const [k, v] of m) if (v === c) m.delete(k);
+    },
   },
 });
 

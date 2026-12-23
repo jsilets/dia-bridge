@@ -20,6 +20,8 @@ const groups = new Map<number, any>();
 let nextGroup = 100, nextTab = 10;
 const cdpLog: any[] = [];
 let ext: WebSocket;
+let emptyProfile: WebSocket;
+const emptyCalls: string[] = [];
 
 function tabsCall(path: string, args: any[]): any {
   const [a, b] = args;
@@ -34,6 +36,7 @@ function tabsCall(path: string, args: any[]): any {
     case "tabs.remove": tabs.splice(tabs.findIndex(t => t.id === a), 1); return;
     case "tabGroups.update": Object.assign(groups.get(a), b); return groups.get(a);
     case "tabGroups.query": return [...groups.values()];
+    case "windows.getAll": return [{ id: 9, focused: false }];
   }
   throw new Error(`fake: ${path}`);
 }
@@ -53,6 +56,19 @@ function cdpCall(tabId: number, method: string, params: any) {
 beforeAll(async () => {
   Bun.spawn([process.execPath, join(import.meta.dir, "../server/daemon.ts")], { env: { ...process.env }, stdout: "ignore", stderr: "inherit" });
   for (let i = 0; i < 50; i++) { await Bun.sleep(100); try { await fetch(`http://127.0.0.1:${PORT}/`); break; } catch {} }
+  // A second Dia profile with no tabs connects first. Dia loads the extension in every profile.
+  emptyProfile = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers: { Origin: "chrome-extension://fakeid" } } as any);
+  emptyProfile.onmessage = e => {
+    const { id, cmd, arg } = JSON.parse(String(e.data));
+    const path = cmd === "call" ? arg[0] : cmd;
+    emptyCalls.push(path);
+    const empty: Record<string, any> = { "tabs.query": [], "tabGroups.query": [], "windows.getAll": [] };
+    if (path in empty) emptyProfile.send(JSON.stringify({ id, ok: true, res: empty[path] }));
+    else emptyProfile.send(JSON.stringify({ id, ok: false, err: `No tab with id: ${JSON.stringify(arg?.[1]?.[0] ?? arg)}.` }));
+  };
+  await new Promise(r => (emptyProfile.onopen = r));
+  emptyProfile.send(JSON.stringify({ event: "hello", version: "1.0.0", id: "fakeid" }));
+  await Bun.sleep(50);
   ext = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers: { Origin: "chrome-extension://fakeid" } } as any);
   ext.onmessage = e => {
     const { id, cmd, arg } = JSON.parse(String(e.data));
@@ -71,6 +87,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   ext?.close();
+  emptyProfile?.close();
   try { await callTool("ping"); } catch {}
   Bun.spawnSync(["pkill", "-f", join(import.meta.dir, "../server/daemon.ts")]);
   rmSync(home, { recursive: true, force: true });
@@ -152,4 +169,14 @@ test("a tab in the user's group needs AgentHost, and says so", async () => {
   groups.set(7, { id: 7, title: "My project", color: "purple" });
   await expect(callTool("work_on_tab", { tabId: 1 })).rejects.toThrow("needs the AgentHost tweak");
   expect(groups.get(7).title).toBe("My project");
+});
+
+test("with two Dia profiles, tab calls go to the profile that has the tab", async () => {
+  const list = await callTool("tabs_list");
+  expect(list.map((t: any) => t.tabId)).toEqual(expect.arrayContaining([1, 2]));
+  const opened = await callTool("tab_open", { url: "https://profile.test/" });
+  expect(tabs.some(t => t.id === opened.tabId && t.url === "https://profile.test/")).toBe(true);
+  emptyCalls.length = 0;
+  await callTool("navigate", { tabId: 2, url: "https://form.test/again" });
+  expect(emptyCalls.filter(c => c === "tabs.update" || c === "cdp" || c === "attach")).toEqual([]);
 });

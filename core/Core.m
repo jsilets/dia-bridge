@@ -4,7 +4,7 @@
 #import <objc/runtime.h>
 #include <os/log.h>
 
-static NSString *const DPCoreVersionString = @"0.4.6";
+static NSString *const DPCoreVersionString = @"0.5.0";
 
 typedef void (^DPReplyBlock)(id res, NSString *err);
 
@@ -16,8 +16,41 @@ typedef struct {
 
 static DPHostAPI DPAPI;
 
+// NSPopover show calls go through this hook. It is installed once per process; an old core stays
+// loaded after a reload, so the hook's code stays valid.
+//  - While dia-bridge runs an icon command, the picker is hidden before it draws, and an anchor
+//    outside the view is moved inside. Dia anchors a nested group's picker at the outer width
+//    (x=187 in a 185-wide cell), and NSPopover refuses to show there (measured on Dia 1.63).
+//  - A short log helps diagnose pickers that do not open.
+static NSMutableArray<NSString *> *DPPopoverLog;
+static IMP DPPopoverShowOriginal;
+static BOOL DPIconInProgress;
+static void DPPopover_show(NSPopover *self, SEL _cmd, NSRect rect, NSView *view, NSRectEdge edge) {
+    NSRect b = view.bounds;
+    if (DPIconInProgress && !NSContainsRect(b, rect) && NSWidth(b) > 2 && NSHeight(b) > 2) {
+        rect.origin.x = MIN(MAX(rect.origin.x, NSMinX(b)), NSMaxX(b) - MAX(NSWidth(rect), 1));
+        rect.origin.y = MIN(MAX(rect.origin.y, NSMinY(b)), NSMaxY(b) - MAX(NSHeight(rect), 1));
+    }
+    if (DPPopoverLog.count > 40) [DPPopoverLog removeObjectsInRange:NSMakeRange(0, 20)];
+    [DPPopoverLog addObject:[NSString stringWithFormat:@"show rel %@ rect=%@ bounds=%@ ours=%d", NSStringFromClass(view.class), NSStringFromRect(rect), NSStringFromRect(b), DPIconInProgress]];
+    ((void (*)(id, SEL, NSRect, NSView *, NSRectEdge))DPPopoverShowOriginal)(self, _cmd, rect, view, edge);
+    if (DPIconInProgress) self.contentViewController.view.window.alphaValue = 0;
+    [DPPopoverLog addObject:[NSString stringWithFormat:@"after: shown=%d", self.isShown]];
+}
+// Each core puts its hook on top when it loads. The hook below it, from an older core or AppKit,
+// becomes its original. Older hooks only log and pass the call on, because their flags stay off.
+static void DPInstallPopoverHook(void) {
+    if (DPPopoverShowOriginal) return;
+    static const char key = 0;
+    DPPopoverLog = objc_getAssociatedObject(NSPopover.class, &key) ?: [NSMutableArray array];
+    objc_setAssociatedObject(NSPopover.class, &key, DPPopoverLog, OBJC_ASSOCIATION_RETAIN);
+    Method m = class_getInstanceMethod(NSPopover.class, @selector(showRelativeToRect:ofView:preferredEdge:));
+    DPPopoverShowOriginal = method_setImplementation(m, (IMP)DPPopover_show);
+}
+
 __attribute__((visibility("default"))) NSString *DPCoreInit(const DPHostAPI *api) {
     DPAPI = *api;
+    DPInstallPopoverHook();
     return DPCoreVersionString;
 }
 
@@ -293,11 +326,13 @@ static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply
     if (!item) return reply(nil, error);
     NSWindow *window = DPSidebarWindow(tab);
     NSResponder *before = window.firstResponder;
+    DPIconInProgress = YES;
     DPRunItem(item);
     __block NSWindow *picker = nil;
     DPPoll(1.5, ^BOOL { picker = DPVisiblePopover(); if (picker) picker.alphaValue = 0; return picker != nil; }, ^(BOOL opened) {
-        if (!opened) { DPRestoreFocus(window, before); return reply(nil, @"the icon picker did not open"); }
+        if (!opened) { DPIconInProgress = NO; DPRestoreFocus(window, before); return reply(nil, @"the icon picker did not open"); }
         void (^close)(NSString *, NSString *) = ^(NSString *result, NSString *err) {
+            DPIconInProgress = NO;
             id pop = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityPopoverRole]; });
             if (!(pop && [pop respondsToSelector:@selector(accessibilityPerformCancel)] && [pop accessibilityPerformCancel])) [picker orderOut:nil];
             DPRestoreFocus(window, before);
@@ -407,10 +442,15 @@ __attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPRe
             NSMutableArray *names = [NSMutableArray array];
             for (NSAccessibilityCustomAction *a in v.accessibilityCustomActions) [names addObject:a.name ?: @"?"];
             NSMutableArray *std = [NSMutableArray array];
-            if ([v respondsToSelector:@selector(accessibilityActionNames)]) [std addObjectsFromArray:[(id)v accessibilityActionNames] ?: @[]];
+            (void)std;
             out[NSStringFromClass(v.class)] = @{ @"custom": names, @"actions": std, @"role": v.accessibilityRole ?: @"" };
         }
         return reply(out, nil);
+    }
+    if ([cmd isEqualToString:@"popoverlog"]) {
+        NSArray *out = [DPPopoverLog copy];
+        if ([req[@"clear"] boolValue]) [DPPopoverLog removeAllObjects];
+        return reply(out ?: @[], nil);
     }
     // Closes any open popover, such as an icon picker, without choosing anything.
     if ([cmd isEqualToString:@"closepopover"]) {

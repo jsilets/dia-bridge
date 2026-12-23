@@ -19,7 +19,7 @@ export const state = {
   agentGroups: new Map<string, number>(),            // `${agent}:${windowId}` -> groupId for tabs the agent opened
   handoffs: new Map<string, { message: string; done: boolean; tabId?: number; created: number }>(),
 };
-type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened"; originalGroup: number; index: number; windowId: number; agentGroup: number };
+type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string };
 
 export function agentLabel(agent: string): string {
   const a = agent.toLowerCase();
@@ -171,7 +171,8 @@ async function startWork(ctx: Ctx, tabId: number) {
   }
   await call(ctx, "tabGroups.update", rec.agentGroup, { title: groupTitle(ctx.agent), color: groupColor(ctx.agent) });
   state.work.set(tabId, rec);
-  await setGroupIcon((await getTab(ctx, tabId)).title);
+  await sleep(250);  // let Dia lay out the renamed group before its menu is read
+  rec.icon = await setGroupIcon((await getTab(ctx, tabId)).title);
   return rec;
 }
 
@@ -245,10 +246,22 @@ export const TOOLS: Tool[] = [
       const t = await getTab(ctx, tabId);
       return { tabId, index: t.index, groupId: t.groupId };
     } },
+  { name: "tab_close", description: "Close a tab that an agent opened or that sits in an agent group (\"… · working\"). It never closes the user's other tabs.",
+    input: { tabId: num("The tab to close") }, required: ["tabId"], async run(ctx, a) {
+      const tabId = needTab(a);
+      const tab = await getTab(ctx, tabId);
+      const group = tab.groupId >= 0 ? await call(ctx, "tabGroups.get", tab.groupId).catch(() => null) : null;
+      const mine = state.work.get(tabId)?.mode === "opened" || / · working$/.test(group?.title ?? "");
+      if (!mine) throw new Error("This tab is the user's. tab_close only closes tabs that agents opened or that sit in an agent group.");
+      if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
+      state.work.delete(tabId);
+      await call(ctx, "tabs.remove", tabId);
+      return { tabId, closed: true };
+    } },
   { name: "work_on_tab", description: "Mark one of the user's existing tabs as in use by this agent: a nested agent group if the tab is in the user's group, otherwise a small agent group in place. Call finish when done.",
     input: { tabId: num("The tab to work on") }, required: ["tabId"], async run(ctx, a) {
       const rec = await startWork(ctx, needTab(a));
-      return { tabId: a.tabId, mode: rec.mode, agentGroup: rec.agentGroup };
+      return { tabId: a.tabId, mode: rec.mode, agentGroup: rec.agentGroup, icon: rec.icon };
     } },
   { name: "finish", description: "End work on a tab: detach, and put the tab back exactly where it was. Without tabId, finishes every tab this agent touched.",
     input: { tabId: num("One tab, or leave out for all"), closeOpened: bool("Also close tabs the agent opened (default false)") }, async run(ctx, a) {
