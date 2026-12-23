@@ -1,0 +1,10 @@
+#!/bin/sh
+# Copies tweak/AgentHost into DiaTweaks' local folder and builds it. Relaunch Dia afterwards.
+# A copy, not a symlink: a link into ~/Documents makes Dia wait at launch on a hidden
+# macOS privacy prompt for the Documents folder.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+dest="$HOME/Library/Application Support/DiaPatches/local/AgentHost"
+mkdir -p "$dest"
+cp "$here/tweak/AgentHost/"*.m "$dest/"
+PATH=/usr/bin:$PATH "$HOME/Library/Application Support/DiaPatches/bin/diatweaks" local build AgentHost
