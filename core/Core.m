@@ -452,6 +452,124 @@ __attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPRe
         if ([req[@"clear"] boolValue]) [DPPopoverLog removeAllObjects];
         return reply(out ?: @[], nil);
     }
+    // Diagnostic: from each tab row down to its content controllers; class names and session ids only.
+    if ([cmd isEqualToString:@"tabsessions"]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSView *tab in DPAllTabRows()) {
+            NSMutableDictionary *r = [NSMutableDictionary dictionary];
+            NSMutableArray *contentViews = [NSMutableArray array];
+            id views = DPSwiftValue(tab, @"contentViews");
+            if ([views isKindOfClass:NSDictionary.class]) [contentViews addObjectsFromArray:[views allValues]];
+            id coalesced = DPSwiftValue(tab, @"coalescedContentView");
+            if (coalesced) [contentViews addObject:coalesced];
+            NSMutableArray *found = [NSMutableArray array];
+            for (id cv in contentViews) {
+                id vm = DPSwiftValue(cv, @"viewModel");
+                id ctrl = DPSwiftValue(vm, @"delegate");
+                r[@"ctrl"] = ctrl ? NSStringFromClass([ctrl class]) : @"nil";
+                id panes = DPSwiftValue(ctrl, @"paneControllers");
+                NSArray *entries = [panes isKindOfClass:NSDictionary.class] ? [panes allValues] : [panes isKindOfClass:NSArray.class] ? panes : (ctrl ? @[ ctrl ] : @[]);
+                for (id e in entries) {
+                    id c = DPSwiftValue(e, @"controller") ?: e;
+                    NSMutableDictionary *f = [NSMutableDictionary dictionaryWithObject:NSStringFromClass([c class]) forKey:@"pane"];
+                    for (NSString *k in @[ @"tabSessionID", @"webContentController", @"webContent", @"contentController", @"browserContent" ]) {
+                        id v = DPSwiftValue(c, k);
+                        if (v) f[k] = [v isKindOfClass:NSNumber.class] ? v : NSStringFromClass([v class]);
+                        id inner = [v isKindOfClass:NSNumber.class] ? nil : DPSwiftValue(v, @"tabSessionID");
+                        if (inner) f[[k stringByAppendingString:@".tabSessionID"]] = [inner description];
+                    }
+                    [found addObject:f];
+                }
+            }
+            r[@"panes"] = found;
+            [out addObject:r];
+            if (out.count >= 4) break;
+        }
+        return reply(out, nil);
+    }
+    // Diagnostic: Dia's scripting model, read in-process. Counts, id shapes and delegate classes only.
+    if ([cmd isEqualToString:@"scriptprobe"]) {
+        NSArray *wins = [NSApp valueForKey:@"appleScriptWindows"];
+        NSMutableArray *out = [NSMutableArray array];
+        for (id w in wins) {
+            id del = DPSwiftValue(w, @"delegate");
+            [out addObject:[NSString stringWithFormat:@"window %@ delegate=%@", [w valueForKey:@"windowId"], del ? NSStringFromClass([del class]) : @"nil"]];
+            for (id p in [w valueForKey:@"appleScriptProfiles"]) {
+                NSArray *tabs = [p valueForKey:@"appleScriptTabs"];
+                id pdel = DPSwiftValue(p, @"delegate"), t0 = tabs.firstObject;
+                [out addObject:[NSString stringWithFormat:@"  profile %@ tabs=%lu spaceID=%@ delegate=%@ tabDelegate=%@ loadedNow=%lu",
+                    [p valueForKey:@"name"], (unsigned long)tabs.count, [DPSwiftValue(p, @"spaceID") description] ?: @"?", pdel ? NSStringFromClass([pdel class]) : @"nil",
+                    t0 && DPSwiftValue(t0, @"delegate") ? NSStringFromClass([DPSwiftValue(t0, @"delegate") class]) : @"nil",
+                    (unsigned long)[[tabs filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"loading == YES"]] count]]];
+            }
+        }
+        return reply(out, nil);
+    }
+    // Diagnostic: every sidebar collection view in Dia's windows, with its item count and position.
+    if ([cmd isEqualToString:@"lists"]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSWindow *w in NSApp.windows) {
+            if (!DPIsKind(w, DPDiaWindow)) continue;
+            NSMutableArray *cvs = [NSMutableArray array];
+            __block void (^walk)(NSView *);
+            __weak __block void (^weak)(NSView *);
+            weak = walk = ^(NSView *v) { if ([v isKindOfClass:NSCollectionView.class] && [NSStringFromClass(v.class) containsString:@"TabList"]) [cvs addObject:v]; for (NSView *sub in v.subviews) weak(sub); };
+            walk(w.contentView);
+            for (NSCollectionView *c in cvs) {
+                NSInteger total = 0;
+                for (NSInteger sec = 0; sec < c.numberOfSections; sec++) total += [c numberOfItemsInSection:sec];
+                NSRect inWin = [c convertRect:c.visibleRect toView:nil];
+                [out addObject:[NSString stringWithFormat:@"window %ld visible=%d list total=%ld onScreenItems=%lu visibleRectInWindow=%@ hidden=%d",
+                    (long)w.windowNumber, w.isVisible, (long)total, (unsigned long)c.indexPathsForVisibleItems.count, NSStringFromRect(inWin), c.isHiddenOrHasHiddenAncestor]];
+            }
+        }
+        return reply(out, nil);
+    }
+    // Diagnostic: the class of each named field along a key path from the first tab row's content controller.
+    if ([cmd isEqualToString:@"probe"]) {
+        NSView *tab = DPAllTabRows().firstObject;
+        id cv = DPSwiftValue(tab, @"coalescedContentView");
+        if (!cv) { id views = DPSwiftValue(tab, @"contentViews"); cv = [views isKindOfClass:NSDictionary.class] ? [views allValues].firstObject : nil; }
+        id ctrl = DPSwiftValue(DPSwiftValue(cv, @"viewModel"), @"delegate");
+        id panes = DPSwiftValue(ctrl, @"paneControllers");
+        id obj = [panes isKindOfClass:NSDictionary.class] ? [panes allValues].firstObject : ctrl;
+        obj = DPSwiftValue(obj, @"controller") ?: obj;
+        NSMutableArray *out = [NSMutableArray arrayWithObject:NSStringFromClass([obj class])];
+        for (NSString *k in req[@"path"] ?: @[]) {
+            obj = DPSwiftValue(obj, k);
+            [out addObject:[NSString stringWithFormat:@"%@ -> %@", k, obj ? NSStringFromClass([obj class]) : @"nil"]];
+            if (!obj) break;
+        }
+        return reply(out, nil);
+    }
+    // Diagnostic: every loaded class with an ivar whose name contains `match`.
+    if ([cmd isEqualToString:@"findivar"]) {
+        NSString *match = req[@"match"] ?: @"";
+        unsigned n = 0;
+        Class *all = objc_copyClassList(&n);
+        NSMutableArray *out = [NSMutableArray array];
+        for (unsigned i = 0; i < n && out.count < 40; i++) {
+            unsigned k = 0;
+            Ivar *vs = class_copyIvarList(all[i], &k);
+            for (unsigned j = 0; j < k; j++) {
+                const char *name = ivar_getName(vs[j]);
+                if (name && strstr(name, match.UTF8String)) [out addObject:[NSString stringWithFormat:@"%s . %s", class_getName(all[i]), name]];
+            }
+            free(vs);
+        }
+        free(all);
+        return reply(out, nil);
+    }
+    // Diagnostic: the field names in one tab row's model state (values dropped).
+    if ([cmd isEqualToString:@"statefields"]) {
+        NSView *row = DPAllTabRows().firstObject;
+        id st = DPTabState(row);
+        NSString *d = [st description] ?: @"";
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"([A-Za-z_][A-Za-z0-9_]*):" options:0 error:nil];
+        NSMutableOrderedSet *names = [NSMutableOrderedSet orderedSet];
+        for (NSTextCheckingResult *m in [re matchesInString:d options:0 range:NSMakeRange(0, d.length)]) [names addObject:[d substringWithRange:[m rangeAtIndex:1]]];
+        return reply(@{ @"stateClass": st ? NSStringFromClass([st class]) : @"nil", @"fields": names.array }, nil);
+    }
     // Closes any open popover, such as an icon picker, without choosing anything.
     if ([cmd isEqualToString:@"closepopover"]) {
         NSWindow *picker = DPVisiblePopover();
@@ -482,7 +600,7 @@ __attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPRe
         NSResponder *r = w.firstResponder;
         return reply(@{ @"active": @(NSApp.isActive), @"window": w.title ?: @"", @"firstResponder": r ? NSStringFromClass(r.class) : @"" }, nil);
     }
-    if (!tab) return reply(nil, @"tab is required");
+    if (!tab && ![cmd isEqualToString:@"statefields"]) return reply(nil, @"tab is required");
     if ([cmd isEqualToString:@"nest"]) return DPNest(tab, reply);
     if ([cmd isEqualToString:@"icon"]) return DPIcon(tab, [req[@"icon"] isKindOfClass:NSString.class] ? req[@"icon"] : @"circlesInHexagon", [req[@"clear"] boolValue], reply);
     if ([cmd isEqualToString:@"items"] || [cmd isEqualToString:@"run"]) {

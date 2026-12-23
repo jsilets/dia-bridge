@@ -115,10 +115,24 @@ async function route(cmd: string, arg: any, timeoutMs: number): Promise<any> {
   return res;
 }
 
+// One line per extension connection: its version and what its profile holds now.
+async function connectionReport() {
+  return Promise.all([...conns].map(async c => {
+    const tabs = c.version.startsWith("1") ? await send(c, "call", ["tabs.query", [{}]], 4000).catch(() => null) : null;
+    const wins = c.version.startsWith("1") ? await send(c, "call", ["windows.getAll", [{}]], 4000).catch(() => null) : null;
+    return { version: c.version, tabs: tabs?.length ?? null, windows: wins?.length ?? null, hosts: tabs ? [...new Set(tabs.map((t: any) => { try { return new URL(t.url).host; } catch { return ""; } }))].slice(0, 6) : [] };
+  }));
+}
+
 const ext: Ext = {
   connected: () => conns.size > 0,
   info: () => { const cs = newest(); return cs.length ? { version: cs[0].version, id: cs[0].id, connections: conns.size, profiles: cs.length } : null; },
-  call: (cmd, arg, timeoutMs = 30000) => route(cmd, arg, timeoutMs),
+  call: (cmd, arg, timeoutMs = 30000) => {
+    if (cmd === "connections") return connectionReport();
+    // Debug: send one call to one connection, by its place in the connection list.
+    if (cmd === "callOn") { const [i, path, args] = arg as [number, string, unknown[]]; const c = [...conns][i]; return c ? send(c, "call", [path, args], timeoutMs) : Promise.reject(new Error("no such connection")); }
+    return route(cmd, arg, timeoutMs);
+  },
 };
 
 const esc = (s: string) => s.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));

@@ -6,7 +6,7 @@ Status: early. The tab, page and handoff tools pass tests against a fake extensi
 
 ## Rules every feature must pass
 
-- Nothing comes to the front. No Dia window jumps above the app you are using.
+- Nothing comes to the front. No Dia window jumps above the app you are using. The one exception is a handoff: when an agent needs you, it may bring its tab to the front. Any other jump is a bug. Find its cause and write it down under "What we measured".
 - No real mouse clicks. The cursor never moves.
 - It works while you are in Dia, and it does not take your text cursor.
 - No Dia restart for an agent action. A restart is allowed only to install or update the tweak.
@@ -85,6 +85,17 @@ Dia shows a debug bar while an agent works. Click **OK** on it to stop all agent
 ```sh
 bun test
 ```
+
+### Spaces and tab identity
+
+- Dia's scripting model lists every tab in every space with a stable id. In-process, the tweak reads it through `NSApp.appleScriptWindows`, `appleScriptProfiles` and `appleScriptTabs`. The extension sees only loaded tabs: 8 of 135 in one test.
+- An agent can read and click a loaded tab in another space while the user stays in their own space.
+- The scripting `move` command moves a tab to another space without a space switch. The tab gets a new id, and it is asleep afterward.
+- `make new tab` in another space switches the window to that space.
+- `focus` brings Dia's window to the front. Dia's own definition says so: "bringing its window forward if needed". Never use it, except for a handoff.
+- Setting a sleeping tab's `URL` from a script does nothing. `execute` needs the `--enable-applescript-javascript` launch flag.
+- The extension runs in the Personal profile and in one hidden profile, whose window is not on screen. It does not run in the other spaces yet.
+- Open problem: wake a sleeping tab in another space without a space switch.
 
 ## Install the tweak
 

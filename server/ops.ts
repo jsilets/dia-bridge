@@ -212,7 +212,7 @@ const bool = (description: string) => ({ type: "boolean", description });
 export const TOOLS: Tool[] = [
   { name: "status", description: "Show whether Dia's extension and the AgentHost tweak are connected, and whether the user stopped agents.",
     input: {}, async run(ctx) {
-      return { extension: ctx.ext.connected() ? ctx.ext.info() : "not connected", agentHost: await hostAvailable(),
+      return { extension: ctx.ext.connected() ? ctx.ext.info() : "not connected", profiles: ctx.ext.connected() ? await ctx.ext.call("connections", null) : [], agentHost: await hostAvailable(),
         stopped: state.stopped ? new Date(state.stopped.at).toISOString() : false, working: [...state.work.keys()] };
     } },
   { name: "tabs_list", description: "List open Dia tabs with id, title, url, group, and whether the user is looking at it.",
@@ -236,6 +236,9 @@ export const TOOLS: Tool[] = [
       const done = await waitLoaded(ctx, tab.id);
       return { tabId: tab.id, title: done.title, url: done.url, groupId: g };
     } },
+  { name: "debug_call_on", description: "Debug only: run one tabs/tabGroups/windows API call on one extension connection, by index from status.profiles.",
+    input: { index: num("Connection index"), path: str("API path such as tabs.create"), args: { type: "array", description: "Arguments" } }, required: ["index", "path"],
+    async run(ctx, a) { const args = typeof a.args === "string" ? JSON.parse(a.args) : a.args ?? []; return ctx.ext.call("callOn", [a.index, a.path, args]); } },
   { name: "tab_move", description: "Move a tab to an index in its window. Set ungroup to take it out of its group first, or groupId to put it in a group.",
     input: { tabId: num("The tab to move"), index: num("The new index; -1 is the end"), ungroup: { type: "boolean", description: "Take the tab out of its group first" }, groupId: num("A group to put the tab in") },
     required: ["tabId"], async run(ctx, a) {
