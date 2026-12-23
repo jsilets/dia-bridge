@@ -1,0 +1,18 @@
+#!/bin/sh
+# Builds core/Core.m into a dylib and tells AgentHost, inside Dia, to load it. No Dia relaunch.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+support="$HOME/Library/Application Support"
+src=$(cat "$support/DiaPatches/source-dir")/src/dylib
+out="$support/dia-bridge/core"
+mkdir -p "$out" && chmod 700 "$out"
+lib="$out/core-$(date +%Y%m%d%H%M%S).dylib"
+clang -dynamiclib -fobjc-arc -fvisibility=hidden -O1 -arch arm64 -mmacosx-version-min=14.0 \
+  -framework AppKit -framework Foundation -undefined dynamic_lookup \
+  $(find "$src" -type d | sed 's/^/-I/' | tr '\n' ' ') \
+  -o "$lib" "$here/core/Core.m"
+chmod 644 "$lib"
+codesign -f -s - "$lib" 2>/dev/null
+ls -t "$out"/core-*.dylib | tail -n +4 | xargs rm -f   # keep the 3 newest
+sock="$support/dia-bridge/host.sock"
+[ -S "$sock" ] && printf '{"cmd":"reload"}\n' | nc -U -w 5 "$sock" || echo "built $lib (Dia not running)"

@@ -235,6 +235,16 @@ export const TOOLS: Tool[] = [
       const done = await waitLoaded(ctx, tab.id);
       return { tabId: tab.id, title: done.title, url: done.url, groupId: g };
     } },
+  { name: "tab_move", description: "Move a tab to an index in its window. Set ungroup to take it out of its group first, or groupId to put it in a group.",
+    input: { tabId: num("The tab to move"), index: num("The new index; -1 is the end"), ungroup: { type: "boolean", description: "Take the tab out of its group first" }, groupId: num("A group to put the tab in") },
+    required: ["tabId"], async run(ctx, a) {
+      const tabId = needTab(a);
+      if (a.ungroup) await call(ctx, "tabs.ungroup", [tabId]);
+      if (typeof a.groupId === "number") await call(ctx, "tabs.group", { tabIds: [tabId], groupId: a.groupId });
+      if (typeof a.index === "number") await call(ctx, "tabs.move", tabId, { index: a.index });
+      const t = await getTab(ctx, tabId);
+      return { tabId, index: t.index, groupId: t.groupId };
+    } },
   { name: "work_on_tab", description: "Mark one of the user's existing tabs as in use by this agent: a nested agent group if the tab is in the user's group, otherwise a small agent group in place. Call finish when done.",
     input: { tabId: num("The tab to work on") }, required: ["tabId"], async run(ctx, a) {
       const rec = await startWork(ctx, needTab(a));

@@ -2,16 +2,18 @@
 // (group icon, nested group, separate, color, move) without showing a menu. A shown menu brings
 // Dia's window to the front; a menu item run from code does not.
 //
+// AgentHost itself is small and stable: the socket, `ping`, `reload`, and a hook that catches a
+// menu before Dia shows it. The commands live in a core dylib (dia-bridge/core/Core.m) that
+// AgentHost loads from ~/Library/Application Support/dia-bridge/core/ at launch and on `reload`.
+// So a change to the commands needs no Dia relaunch.
+//
 // Protocol: one JSON object per line on the Unix socket
 //   ~/Library/Application Support/dia-bridge/host.sock   (mode 0600, same-user peers only)
-// Requests:  {"id":1,"cmd":"ping"}
-//            {"id":2,"cmd":"rows"}
-//            {"id":3,"cmd":"items","kind":"tab"|"group","tab":"<tab title>"}
-//            {"id":4,"cmd":"run","kind":"tab"|"group","tab":"<tab title>","item":"Add Icon…|Change Icon…"}
-//            {"id":5,"cmd":"focus"}
+// Requests:  {"id":1,"cmd":"ping"}  {"id":2,"cmd":"reload"}  anything else goes to the core.
 // Replies:   {"id":N,"ok":true,"res":...} or {"id":N,"ok":false,"err":"..."}
 #import "StdPatch/StdPatch.h"
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -19,281 +21,98 @@
 
 extern DPPatch DPAgentHost;
 
-static NSString *const DPHostVersion = @"0.2";
-
-#pragma mark - Sidebar lookup
-
-static NSString *DPRowTitle(NSView *tab) {
-    NSString *title = tab.accessibilityTitle;
-    return [title isKindOfClass:NSString.class] ? title : nil;
-}
-
-static void DPCollectTabs(NSView *root, Class kind, NSMutableArray<NSView *> *out) {
-    if (!root || root.hidden) return;
-    if ([root isKindOfClass:kind]) [out addObject:root];
-    for (NSView *sub in root.subviews) DPCollectTabs(sub, kind, out);
-}
-
-static NSArray<NSView *> *DPAllTabRows(void) {
-    Class kind = objc_getClass(DPDiaTabView);
-    NSMutableArray *rows = [NSMutableArray array];
-    if (!kind) return rows;
-    for (NSWindow *window in NSApp.windows) {
-        if (!window.isVisible || !DPIsKind(window, DPDiaWindow)) continue;
-        DPCollectTabs(window.contentView, kind, rows);
-    }
-    return rows;
-}
-
-static NSView *DPTabRow(NSString *title) {
-    for (NSView *row in DPAllTabRows())
-        if ([DPRowTitle(row) isEqualToString:title]) return row;
-    return nil;
-}
-
-// The innermost group around a tab row, and that group's header view.
-static NSView *DPGroupViewOf(NSView *row) {
-    for (NSView *view = row.superview; view; view = view.superview)
-        if (DPIsKind(view, DPDiaTabGroupView)) return view;
-    return nil;
-}
-
-static NSView *DPFindHeader(NSView *root) {
-    if (DPIsKind(root, DPDiaTabGroupHeader)) return root;
-    for (NSView *sub in root.subviews) {
-        if (DPIsKind(sub, DPDiaTabGroupView)) continue;  // a nested group's header is not ours
-        NSView *found = DPFindHeader(sub);
-        if (found) return found;
-    }
-    return nil;
-}
-
-static NSInteger DPGroupDepth(NSView *row) {
-    NSInteger depth = 0;
-    for (NSView *view = row.superview; view; view = view.superview)
-        if (DPIsKind(view, DPDiaTabGroupView)) depth++;
-    return depth;
-}
-
-#pragma mark - Menus without showing them
-
-static NSMenu *DPMenuOfView(NSView *view) {
-    NSPoint point = [view convertPoint:NSMakePoint(NSMidX(view.bounds), NSMidY(view.bounds)) toView:nil];
-    NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:point modifierFlags:0
-                                       timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:view.window.windowNumber
-                                         context:nil eventNumber:0 clickCount:1 pressure:1];
-    NSMenu *menu = [view menuForEvent:click];
-    if (menu.delegate && [menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
-    [menu update];
-    return menu;
-}
-
-static NSMenu *DPMenuFor(NSString *kind, NSString *tabTitle, NSString **error) {
-    NSView *row = DPTabRow(tabTitle);
-    if (!row) { *error = [NSString stringWithFormat:@"no sidebar tab titled \"%@\"", tabTitle]; return nil; }
-    if ([kind isEqualToString:@"tab"]) {
-        NSMenu *menu = DPMenuOfView(row);
-        if (!menu) *error = @"tab has no menu";
-        return menu;
-    }
-    NSView *group = DPGroupViewOf(row);
-    if (!group) { *error = @"tab is not in a group"; return nil; }
-    NSView *header = DPFindHeader(group);
-    if (!header) { *error = @"group header not found"; return nil; }
-    NSMenu *menu = DPMenuOfView(header);
-    if (!menu) *error = @"group header has no menu";
-    return menu;
-}
-
-static void DPListItems(NSMenu *menu, NSString *prefix, NSMutableArray *out) {
-    for (NSMenuItem *item in menu.itemArray) {
-        if (item.isSeparatorItem || item.hidden) continue;
-        NSString *title = item.title.length ? item.title : (item.accessibilityLabel ?: @"");
-        NSString *path = prefix.length ? [NSString stringWithFormat:@"%@ > %@", prefix, title] : title;
-        [out addObject:@{ @"title": path, @"enabled": @(item.enabled) }];
-        if (item.submenu) DPListItems(item.submenu, path, out);
-    }
-}
-
-static NSMenuItem *DPFindItem(NSMenu *menu, NSArray<NSString *> *titles) {
-    for (NSMenuItem *item in menu.itemArray) {
-        if (item.hidden) continue;
-        if ([titles containsObject:item.title] && item.enabled) return item;
-        NSMenuItem *found = item.submenu ? DPFindItem(item.submenu, titles) : nil;
-        if (found) return found;
-    }
-    return nil;
-}
-
-#pragma mark - Focus: the user's text cursor goes back where it was
-
-typedef struct { __unsafe_unretained NSWindow *window; __unsafe_unretained NSResponder *responder; } DPFocus;
-
-static NSWindow *DPSidebarWindow(NSString *tabTitle) {
-    NSView *row = tabTitle ? DPTabRow(tabTitle) : nil;
-    return row.window ?: NSApp.keyWindow;
-}
-
-static void DPRestoreFocus(NSWindow *window, NSResponder *responder) {
-    if (!window || !responder) return;
-    for (NSNumber *delay in @[ @0.0, @0.2, @0.6, @1.2 ]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (window.firstResponder != responder) [window makeFirstResponder:responder];
-        });
-    }
-}
-
-static void DPRunItem(NSMenuItem *item) { [item.menu performActionForItemAtIndex:[item.menu indexOfItem:item]]; }
-
-// Calls `check` on the main queue every 40 ms until it returns YES or the time runs out.
-static void DPPoll(double seconds, BOOL (^check)(void), void (^done)(BOOL ok)) {
-    if (check()) { done(YES); return; }
-    if (seconds <= 0) { done(NO); return; }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DPPoll(seconds - 0.04, check, done); });
-}
-
-#pragma mark - Accessibility inside Dia (no system AX calls, so no window comes forward)
-
-static NSString *DPAXLabel(id el) {
-    NSString *label = nil;
-    if ([el respondsToSelector:@selector(accessibilityLabel)]) label = [el accessibilityLabel];
-    if (!label.length && [el respondsToSelector:@selector(accessibilityTitle)]) label = [el accessibilityTitle];
-    return label ?: @"";
-}
-
-static NSString *DPAXRole(id el) { return [el respondsToSelector:@selector(accessibilityRole)] ? ([el accessibilityRole] ?: @"") : @""; }
-
-static void DPAXWalk(id el, int depth, BOOL (^visit)(id el)) {
-    if (!el || depth > 30) return;
-    if (visit(el)) return;
-    NSArray *kids = [el respondsToSelector:@selector(accessibilityChildren)] ? [el accessibilityChildren] : nil;
-    for (id kid in kids) DPAXWalk(kid, depth + 1, visit);
-}
-
-static id DPAXFind(id root, BOOL (^match)(id el)) {
-    __block id found = nil;
-    DPAXWalk(root, 0, ^BOOL(id el) { if (found) return YES; if (match(el)) { found = el; return YES; } return NO; });
-    return found;
-}
-
-static NSWindow *DPVisiblePopover(void) {
-    for (NSWindow *w in NSApp.windows)
-        if (w.isVisible && [NSStringFromClass(w.class) containsString:@"Popover"]) return w;
-    return nil;
-}
-
-#pragma mark - Commands
+static NSString *const DPHostVersion = @"0.4";
 
 typedef void (^DPReplyBlock)(id res, NSString *err);
 
-static NSMenuItem *DPItemFor(NSString *kind, NSString *tab, NSString *titles, NSString **error) {
-    NSMenu *menu = DPMenuFor(kind, tab, error);
-    if (!menu) return nil;
-    NSMenuItem *item = DPFindItem(menu, [titles componentsSeparatedByString:@"|"]);
-    if (!item) *error = [NSString stringWithFormat:@"no enabled menu item \"%@\"", titles];
-    return item;
+// Keep in step with DPHostAPI in core/Core.m.
+typedef struct {
+    int version;
+    NSMenu *(*captureMenu)(void (^trigger)(void));
+} DPHostAPI;
+
+typedef void (*DPCoreHandleFn)(NSDictionary *req, DPReplyBlock reply);
+typedef NSString *(*DPCoreInitFn)(const DPHostAPI *api);
+
+#pragma mark - Catch a menu before it shows
+
+// Dia builds a group's menu in rightMouseDown: and pops it up at once. While capturing, the pop-up
+// methods keep the menu and show nothing.
+static BOOL DPCapturing;
+static NSMenu *DPCaptured;
+
+static BOOL DPMenu_popUp(NSMenu *self, SEL _cmd, NSMenuItem *item, NSPoint location, NSView *view) {
+    if (DPCapturing) { DPCaptured = self; return NO; }
+    return DPCallOriginal(DPMenu_popUp, self, item, location, view);
 }
 
-// A nested agent group around one tab: Dia's own "New Group with Tab", then the rename box is closed at once.
-static void DPNest(NSString *tab, DPReplyBlock reply) {
-    NSString *error = nil;
-    NSMenuItem *item = DPItemFor(@"tab", tab, @"New Group with Tab", &error);
-    if (!item) return reply(nil, error);
-    NSWindow *window = DPSidebarWindow(tab);
-    NSResponder *before = window.firstResponder;
-    DPRunItem(item);
-    DPPoll(1.5, ^BOOL {
-        NSResponder *r = window.firstResponder;
-        return r != before && [r isKindOfClass:NSTextView.class] && ((NSTextView *)r).isFieldEditor;
-    }, ^(BOOL renaming) {
-        if (renaming) [(NSTextView *)window.firstResponder insertNewline:nil];
-        DPRestoreFocus(window, before);
-        reply(@{ @"nested": @YES, @"closedRename": @(renaming) }, nil);
-    });
+static void DPMenu_popUpContext(id self, SEL _cmd, NSMenu *menu, NSEvent *event, NSView *view) {
+    if (DPCapturing) { DPCaptured = menu; return; }
+    DPCallOriginal(DPMenu_popUpContext, self, menu, event, view);
 }
 
-// Sets or clears the icon of the group that holds `tab`. The picker opens hidden, gets one press, and closes.
-static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply) {
-    NSString *error = nil;
-    NSMenuItem *item = DPItemFor(@"group", tab, @"Add Icon…|Change Icon…", &error);
-    if (!item) return reply(nil, error);
-    NSWindow *window = DPSidebarWindow(tab);
-    NSResponder *before = window.firstResponder;
-    DPRunItem(item);
-    __block NSWindow *picker = nil;
-    DPPoll(1.5, ^BOOL { picker = DPVisiblePopover(); if (picker) picker.alphaValue = 0; return picker != nil; }, ^(BOOL opened) {
-        if (!opened) { DPRestoreFocus(window, before); return reply(nil, @"the icon picker did not open"); }
-        void (^close)(NSString *, NSString *) = ^(NSString *result, NSString *err) {
-            id pop = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityPopoverRole]; });
-            if (!(pop && [pop respondsToSelector:@selector(accessibilityPerformCancel)] && [pop accessibilityPerformCancel])) [picker orderOut:nil];
-            DPRestoreFocus(window, before);
-            reply(result ? @{ @"icon": result } : nil, err);
-        };
-        BOOL (^isButton)(id, NSString *) = ^BOOL(id el, NSString *label) {
-            return [DPAXRole(el) isEqualToString:NSAccessibilityButtonRole] && [DPAXLabel(el) isEqualToString:label];
-        };
-        if (clear) {
-            id trash = DPAXFind(picker, ^BOOL(id el) { return isButton(el, @""); });
-            if (!trash) return close(nil, @"no clear button: the group has no icon");
-            [trash accessibilityPerformPress];
-            return dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(@"cleared", nil); });
-        }
-        id tabRadio = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityRadioButtonRole] && [DPAXLabel(el) isEqualToString:@"Icon"]; });
-        if (tabRadio) [tabRadio accessibilityPerformPress];
-        __block id button = nil;
-        DPPoll(1.0, ^BOOL { button = DPAXFind(picker, ^BOOL(id el) { return isButton(el, icon); }); return button != nil; }, ^(BOOL found) {
-            if (!found) return close(nil, [NSString stringWithFormat:@"no icon named %@", icon]);
-            [button accessibilityPerformPress];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(icon, nil); });
-        });
-    });
+static NSMenu *DPCaptureMenu(void (^trigger)(void)) {
+    DPCapturing = YES;
+    DPCaptured = nil;
+    @try { trigger(); }
+    @finally { DPCapturing = NO; }
+    NSMenu *menu = DPCaptured;
+    DPCaptured = nil;
+    return menu;
+}
+
+static const DPHostAPI DPAPI = { .version = 1, .captureMenu = DPCaptureMenu };
+
+#pragma mark - Core
+
+static DPCoreHandleFn DPCore;
+static NSString *DPCoreName, *DPCoreVersion;
+
+static NSString *DPSupportDir(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-bridge"];
+}
+
+// Loads the newest core-*.dylib. The file must belong to this user and be writable only by them.
+static NSString *DPLoadCore(void) {
+    NSString *dir = [DPSupportDir() stringByAppendingPathComponent:@"core"];
+    NSArray *names = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]
+        filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF BEGINSWITH 'core-' AND SELF ENDSWITH '.dylib'"]];
+    NSString *name = [names sortedArrayUsingSelector:@selector(compare:)].lastObject;
+    if (!name) return @"no core dylib";
+    if ([name isEqualToString:DPCoreName]) return nil;
+    NSString *path = [dir stringByAppendingPathComponent:name];
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) || st.st_uid != getuid() || (st.st_mode & 022)) return @"core dylib has unsafe owner or mode";
+    void *image = dlopen(path.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+    if (!image) return [NSString stringWithFormat:@"dlopen: %s", dlerror()];
+    DPCoreInitFn init = (DPCoreInitFn)dlsym(image, "DPCoreInit");
+    DPCoreHandleFn handle = (DPCoreHandleFn)dlsym(image, "DPCoreHandle");
+    if (!init || !handle) return @"core dylib lacks DPCoreInit or DPCoreHandle";
+    DPCoreVersion = init(&DPAPI);
+    DPCore = handle;
+    DPCoreName = name;
+    return nil;
 }
 
 static void DPHandle(NSDictionary *req, DPReplyBlock reply) {
-    NSString *cmd = req[@"cmd"], *tab = [req[@"tab"] isKindOfClass:NSString.class] ? req[@"tab"] : nil;
-    if ([cmd isEqualToString:@"ping"]) return reply(@{ @"version": DPHostVersion, @"pid": @(getpid()) }, nil);
-    if ([cmd isEqualToString:@"rows"]) {
-        NSMutableArray *out = [NSMutableArray array];
-        for (NSView *row in DPAllTabRows()) {
-            NSString *title = DPRowTitle(row);
-            if (title) [out addObject:@{ @"title": title, @"depth": @(DPGroupDepth(row)) }];
-        }
-        return reply(out, nil);
+    NSString *cmd = req[@"cmd"];
+    if ([cmd isEqualToString:@"ping"])
+        return reply(@{ @"version": DPHostVersion, @"core": DPCoreName ?: @"", @"coreVersion": DPCoreVersion ?: @"", @"pid": @(getpid()) }, nil);
+    if ([cmd isEqualToString:@"reload"]) {
+        NSString *err = DPLoadCore();
+        return err ? reply(nil, err) : reply(@{ @"core": DPCoreName, @"coreVersion": DPCoreVersion ?: @"" }, nil);
     }
-    if ([cmd isEqualToString:@"focus"]) {
-        NSWindow *w = DPSidebarWindow(tab);
-        NSResponder *r = w.firstResponder;
-        return reply(@{ @"active": @(NSApp.isActive), @"window": w.title ?: @"", @"firstResponder": r ? NSStringFromClass(r.class) : @"" }, nil);
+    if (!DPCore) {
+        NSString *err = DPLoadCore();
+        if (!DPCore) return reply(nil, err ?: @"no core");
     }
-    if (!tab) return reply(nil, @"tab is required");
-    if ([cmd isEqualToString:@"nest"]) return DPNest(tab, reply);
-    if ([cmd isEqualToString:@"icon"]) return DPIcon(tab, [req[@"icon"] isKindOfClass:NSString.class] ? req[@"icon"] : @"circlesInHexagon", [req[@"clear"] boolValue], reply);
-    if ([cmd isEqualToString:@"items"] || [cmd isEqualToString:@"run"]) {
-        NSString *error = nil;
-        NSString *kind = req[@"kind"] ?: @"tab";
-        if ([cmd isEqualToString:@"items"]) {
-            NSMenu *menu = DPMenuFor(kind, tab, &error);
-            if (!menu) return reply(nil, error);
-            NSMutableArray *out = [NSMutableArray array];
-            DPListItems(menu, @"", out);
-            return reply(out, nil);
-        }
-        NSMenuItem *item = DPItemFor(kind, tab, req[@"item"] ?: @"", &error);
-        if (!item) return reply(nil, error);
-        NSWindow *window = DPSidebarWindow(tab);
-        NSResponder *before = window.firstResponder;
-        NSString *ran = item.title;
-        DPRunItem(item);
-        DPRestoreFocus(window, before);
-        return reply(@{ @"ran": ran }, nil);
-    }
-    reply(nil, [NSString stringWithFormat:@"unknown cmd %@", cmd]);
+    DPCore(req, reply);
 }
 
 #pragma mark - Socket
 
 static NSString *DPSocketPath(void) {
-    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-bridge"];
+    NSString *dir = DPSupportDir();
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
                                              attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
     return [dir stringByAppendingPathComponent:@"host.sock"];
@@ -374,7 +193,9 @@ static void DPInstallAgentHost(void) {
     BOOL hasExtension = [NSFileManager.defaultManager fileExistsAtPath:[extension stringByAppendingPathComponent:@"manifest.json"]];
     if (!DPAgentHost.on) { if (hasExtension) DPDropExtension(extension); return; }
     if (hasExtension) DPLoadExtension(extension);
-    DPOnLaunch(^{ DPStartHost(); });
+    DPHook("NSMenu", @selector(popUpMenuPositioningItem:atLocation:inView:), (IMP)DPMenu_popUp);
+    DPHookClass(object_getClass(NSMenu.class), @selector(popUpContextMenu:withEvent:forView:), (IMP)DPMenu_popUpContext);
+    DPOnLaunch(^{ DPLoadCore(); DPStartHost(); });
 }
 
 DP_PATCH(DPAgentHost) {

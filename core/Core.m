@@ -1,0 +1,421 @@
+// dia-bridge core: the AgentHost commands. AgentHost (tweak/AgentHost) loads this dylib at run
+// time, so a change here needs no Dia relaunch. Build and load it with scripts/build-core.
+#import "StdPatch/StdPatch.h"
+#import <objc/runtime.h>
+#include <os/log.h>
+
+static NSString *const DPCoreVersionString = @"0.4.5";
+
+typedef void (^DPReplyBlock)(id res, NSString *err);
+
+// Keep in step with DPHostAPI in tweak/AgentHost/AgentHost.m.
+typedef struct {
+    int version;
+    NSMenu *(*captureMenu)(void (^trigger)(void));
+} DPHostAPI;
+
+static DPHostAPI DPAPI;
+
+__attribute__((visibility("default"))) NSString *DPCoreInit(const DPHostAPI *api) {
+    DPAPI = *api;
+    return DPCoreVersionString;
+}
+
+#pragma mark - Sidebar lookup
+
+static NSString *DPRowTitle(NSView *tab) {
+    NSString *title = tab.accessibilityTitle;
+    return [title isKindOfClass:NSString.class] ? title : nil;
+}
+
+static void DPCollectTabs(NSView *root, Class kind, NSMutableArray<NSView *> *out) {
+    if (!root) return;
+    if ([root isKindOfClass:kind]) [out addObject:root];
+    for (NSView *sub in root.subviews) DPCollectTabs(sub, kind, out);
+}
+
+static NSArray<NSView *> *DPAllTabRows(void) {
+    Class kind = objc_getClass(DPDiaTabView);
+    NSMutableArray *rows = [NSMutableArray array];
+    if (!kind) return rows;
+    for (NSWindow *window in NSApp.windows) {
+        if (!window.isVisible || !DPIsKind(window, DPDiaWindow)) continue;
+        DPCollectTabs(window.contentView, kind, rows);
+    }
+    return rows;
+}
+
+// The request's depth, when given, picks between rows with the same title.
+static NSInteger DPWantDepth = -1;
+static NSInteger DPGroupDepth(NSView *row);
+
+// The one sidebar row with this title. More than one match is an error: a wrong row can close the
+// user's tab (measured: "Close" on a duplicate "New Tab" title closed the user's start page).
+static NSView *DPTabRowChecked(NSString *title, NSString **error) {
+    NSMutableArray<NSView *> *hits = [NSMutableArray array];
+    for (NSView *row in DPAllTabRows())
+        if ([DPRowTitle(row) isEqualToString:title] && (DPWantDepth < 0 || DPGroupDepth(row) == DPWantDepth)) [hits addObject:row];
+    if (hits.count == 1) return hits.firstObject;
+    if (error) *error = hits.count ? [NSString stringWithFormat:@"%lu sidebar rows match that title; pass depth", (unsigned long)hits.count]
+                                   : [NSString stringWithFormat:@"no sidebar tab titled \"%@\"", title];
+    return nil;
+}
+
+static NSView *DPTabRow(NSString *title) { return DPTabRowChecked(title, NULL); }
+
+// The innermost group around a tab row, and that group's header view.
+static BOOL DPIsGroup(NSView *view) { return DPIsKind(view, DPDiaTabGroupView) || DPIsKind(view, DPDiaTabGroupCell); }
+
+static NSView *DPCollectionOf(NSView *view) {
+    for (NSView *v = view.superview; v; v = v.superview)
+        if ([v isKindOfClass:NSCollectionView.class]) return v;
+    return nil;
+}
+
+// Dia 1.63 draws the sidebar as one flat collection view. An open group is one tall cell, and its
+// tabs are separate cells laid over it. So the groups around a tab are the group cells whose frame
+// holds the tab's center, innermost (shortest) first. Older Dia nests the views, so walk up as well.
+static NSArray<NSView *> *DPGroupsAround(NSView *row) {
+    NSMutableArray<NSView *> *groups = [NSMutableArray array];
+    for (NSView *view = row.superview; view; view = view.superview)
+        if (DPIsGroup(view)) [groups addObject:view];
+    NSView *cv = DPCollectionOf(row);
+    if (!cv) return groups;
+    NSRect r = [row convertRect:row.bounds toView:cv];
+    NSPoint mid = NSMakePoint(NSMidX(r), NSMidY(r));
+    NSMutableArray<NSView *> *cells = [NSMutableArray array];
+    for (NSView *g in DPFindViews(DPDiaTabGroupCell)) {
+        if (g.window != row.window || DPCollectionOf(g) != cv || g.isHiddenOrHasHiddenAncestor || [groups containsObject:g]) continue;
+        NSRect gr = [g convertRect:g.bounds toView:cv];
+        if (NSPointInRect(mid, gr) && NSHeight(gr) > NSHeight(r) + 1) [cells addObject:g];
+    }
+    [cells sortUsingComparator:^NSComparisonResult(NSView *a, NSView *b) {
+        return [@(NSHeight(a.frame)) compare:@(NSHeight(b.frame))];
+    }];
+    [groups addObjectsFromArray:cells];
+    return groups;
+}
+
+static NSView *DPGroupViewOf(NSView *row) { return DPGroupsAround(row).firstObject; }
+
+static NSView *DPFindHeader(NSView *root) {
+    if (DPIsKind(root, DPDiaTabGroupHeader)) return root;
+    for (NSView *sub in root.subviews) {
+        if (DPIsKind(sub, DPDiaTabGroupView)) continue;  // a nested group's header is not ours
+        NSView *found = DPFindHeader(sub);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static NSInteger DPGroupDepth(NSView *row) { return (NSInteger)DPGroupsAround(row).count; }
+
+#pragma mark - Menus without showing them
+
+static NSMenu *DPMenuOfView(NSView *view) {
+    NSPoint point = [view convertPoint:NSMakePoint(NSMidX(view.bounds), NSMidY(view.bounds)) toView:nil];
+    NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:point modifierFlags:0
+                                       timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:view.window.windowNumber
+                                         context:nil eventNumber:0 clickCount:1 pressure:1];
+    NSMenu *menu = [view menuForEvent:click];
+    if (menu.delegate && [menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
+    [menu update];
+    return menu;
+}
+
+// Dia 1.63 builds a group's menu in rightMouseDown: and pops it up at once. The host catches it, so
+// nothing shows. The click point is the group's header line: the top of the cell.
+// Only for group cells. A tab row's rightMouseDown: goes through NSView's own path, which shows a
+// real menu and waits in a tracking loop (measured on Dia 1.63).
+static NSMenu *DPCaughtMenu(NSView *cell, BOOL headerLine) {
+    if (!DPIsKind(cell, DPDiaTabGroupCell)) return nil;
+    NSRect b = cell.bounds;
+    CGFloat y = !headerLine ? NSMidY(b) : cell.isFlipped ? NSMinY(b) + 14 : NSMaxY(b) - 14;
+    NSPoint point = [cell convertPoint:NSMakePoint(NSMinX(b) + 40, y) toView:nil];
+    NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:point modifierFlags:0
+                                       timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:cell.window.windowNumber
+                                         context:nil eventNumber:0 clickCount:1 pressure:1];
+    NSMenu *menu = DPAPI.captureMenu(^{ [cell rightMouseDown:click]; });
+    if (menu.delegate && [menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
+    [menu update];
+    return menu;
+}
+
+static NSMenu *DPMenuFor(NSString *kind, NSString *tabTitle, NSString **error) {
+    NSView *row = DPTabRowChecked(tabTitle, error);
+    if (!row) return nil;
+    if ([kind isEqualToString:@"tab"]) {
+        NSMenu *menu = DPMenuOfView(row);
+        if (!menu) *error = @"tab has no menu";
+        return menu;
+    }
+    NSView *group = DPGroupViewOf(row);
+    if (!group) { *error = @"tab is not in a group"; return nil; }
+    if (DPIsKind(group, DPDiaTabGroupCell)) {
+        NSMenu *menu = DPCaughtMenu(group, YES);
+        if (!menu) *error = @"group cell gave no menu";
+        return menu;
+    }
+    NSView *header = DPFindHeader(group);
+    if (!header) { *error = @"group header not found"; return nil; }
+    NSMenu *menu = DPMenuOfView(header);
+    if (!menu) *error = @"group header has no menu";
+    return menu;
+}
+
+static void DPListItems(NSMenu *menu, NSString *prefix, NSMutableArray *out) {
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.isSeparatorItem || item.hidden) continue;
+        NSString *title = item.title.length ? item.title : (item.accessibilityLabel ?: @"");
+        NSString *path = prefix.length ? [NSString stringWithFormat:@"%@ > %@", prefix, title] : title;
+        [out addObject:@{ @"title": path, @"enabled": @(item.enabled) }];
+        if (item.submenu) DPListItems(item.submenu, path, out);
+    }
+}
+
+static NSMenuItem *DPFindItem(NSMenu *menu, NSArray<NSString *> *titles) {
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.hidden) continue;
+        if ([titles containsObject:item.title] && item.enabled) return item;
+        NSMenuItem *found = item.submenu ? DPFindItem(item.submenu, titles) : nil;
+        if (found) return found;
+    }
+    return nil;
+}
+
+#pragma mark - Focus: the user's text cursor goes back where it was
+
+typedef struct { __unsafe_unretained NSWindow *window; __unsafe_unretained NSResponder *responder; } DPFocus;
+
+static NSWindow *DPSidebarWindow(NSString *tabTitle) {
+    NSView *row = tabTitle ? DPTabRow(tabTitle) : nil;
+    return row.window ?: NSApp.keyWindow;
+}
+
+static void DPRestoreFocus(NSWindow *window, NSResponder *responder) {
+    if (!window || !responder) return;
+    for (NSNumber *delay in @[ @0.0, @0.2, @0.6, @1.2 ]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (window.firstResponder != responder) [window makeFirstResponder:responder];
+        });
+    }
+}
+
+static void DPRunItem(NSMenuItem *item) {
+    NSMenu *menu = item.menu;
+    if (!menu) { os_log(OS_LOG_DEFAULT, "dia-bridge core: menu item has no menu"); return; }
+    [menu performActionForItemAtIndex:[menu indexOfItem:item]];
+}
+
+// Calls `check` on the main queue every 40 ms until it returns YES or the time runs out.
+static void DPPoll(double seconds, BOOL (^check)(void), void (^done)(BOOL ok)) {
+    if (check()) { done(YES); return; }
+    if (seconds <= 0) { done(NO); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DPPoll(seconds - 0.04, check, done); });
+}
+
+#pragma mark - Accessibility inside Dia (no system AX calls, so no window comes forward)
+
+static NSString *DPAXLabel(id el) {
+    NSString *label = nil;
+    if ([el respondsToSelector:@selector(accessibilityLabel)]) label = [el accessibilityLabel];
+    if (!label.length && [el respondsToSelector:@selector(accessibilityTitle)]) label = [el accessibilityTitle];
+    return label ?: @"";
+}
+
+static NSString *DPAXRole(id el) { return [el respondsToSelector:@selector(accessibilityRole)] ? ([el accessibilityRole] ?: @"") : @""; }
+
+static void DPAXWalk(id el, int depth, BOOL (^visit)(id el)) {
+    if (!el || depth > 30) return;
+    if (visit(el)) return;
+    NSArray *kids = [el respondsToSelector:@selector(accessibilityChildren)] ? [el accessibilityChildren] : nil;
+    for (id kid in kids) DPAXWalk(kid, depth + 1, visit);
+}
+
+static id DPAXFind(id root, BOOL (^match)(id el)) {
+    __block id found = nil;
+    DPAXWalk(root, 0, ^BOOL(id el) { if (found) return YES; if (match(el)) { found = el; return YES; } return NO; });
+    return found;
+}
+
+static NSWindow *DPVisiblePopover(void) {
+    for (NSWindow *w in NSApp.windows)
+        if (w.isVisible && [NSStringFromClass(w.class) containsString:@"Popover"]) return w;
+    return nil;
+}
+
+#pragma mark - Commands
+
+
+// A menu item holds its menu weakly. Keep the last menu alive, or item.menu is nil and a run does nothing.
+static NSMenu *DPHeldMenu;
+
+static NSMenuItem *DPItemFor(NSString *kind, NSString *tab, NSString *titles, NSString **error) {
+    NSMenu *menu = DPMenuFor(kind, tab, error);
+    DPHeldMenu = menu;
+    if (!menu) return nil;
+    NSMenuItem *item = DPFindItem(menu, [titles componentsSeparatedByString:@"|"]);
+    if (!item) *error = [NSString stringWithFormat:@"no enabled menu item \"%@\"", titles];
+    return item;
+}
+
+// A nested agent group around one tab: Dia's own "New Group with Tab", then the rename box is closed at once.
+static void DPNest(NSString *tab, DPReplyBlock reply) {
+    NSString *error = nil;
+    NSMenuItem *item = DPItemFor(@"tab", tab, @"New Group with Tab", &error);
+    if (!item) return reply(nil, error);
+    NSWindow *window = DPSidebarWindow(tab);
+    NSResponder *before = window.firstResponder;
+    DPRunItem(item);
+    DPPoll(1.5, ^BOOL {
+        NSResponder *r = window.firstResponder;
+        return r != before && [r isKindOfClass:NSTextView.class] && ((NSTextView *)r).isFieldEditor;
+    }, ^(BOOL renaming) {
+        if (renaming) [(NSTextView *)window.firstResponder insertNewline:nil];
+        DPRestoreFocus(window, before);
+        reply(@{ @"nested": @YES, @"closedRename": @(renaming) }, nil);
+    });
+}
+
+// Sets or clears the icon of the group that holds `tab`. The picker opens hidden, gets one press, and closes.
+static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply) {
+    NSString *error = nil;
+    NSMenuItem *item = DPItemFor(@"group", tab, @"Add Icon…|Change Icon…", &error);
+    if (!item) return reply(nil, error);
+    NSWindow *window = DPSidebarWindow(tab);
+    NSResponder *before = window.firstResponder;
+    DPRunItem(item);
+    __block NSWindow *picker = nil;
+    DPPoll(1.5, ^BOOL { picker = DPVisiblePopover(); if (picker) picker.alphaValue = 0; return picker != nil; }, ^(BOOL opened) {
+        if (!opened) { DPRestoreFocus(window, before); return reply(nil, @"the icon picker did not open"); }
+        void (^close)(NSString *, NSString *) = ^(NSString *result, NSString *err) {
+            id pop = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityPopoverRole]; });
+            if (!(pop && [pop respondsToSelector:@selector(accessibilityPerformCancel)] && [pop accessibilityPerformCancel])) [picker orderOut:nil];
+            DPRestoreFocus(window, before);
+            reply(result ? @{ @"icon": result } : nil, err);
+        };
+        BOOL (^isButton)(id, NSString *) = ^BOOL(id el, NSString *label) {
+            return [DPAXRole(el) isEqualToString:NSAccessibilityButtonRole] && [DPAXLabel(el) isEqualToString:label];
+        };
+        if (clear) {
+            id trash = DPAXFind(picker, ^BOOL(id el) { return isButton(el, @""); });
+            if (!trash) return close(nil, @"no clear button: the group has no icon");
+            [trash accessibilityPerformPress];
+            return dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(@"cleared", nil); });
+        }
+        id tabRadio = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityRadioButtonRole] && [DPAXLabel(el) isEqualToString:@"Icon"]; });
+        if (tabRadio) [tabRadio accessibilityPerformPress];
+        __block id button = nil;
+        DPPoll(1.0, ^BOOL { button = DPAXFind(picker, ^BOOL(id el) { return isButton(el, icon); }); return button != nil; }, ^(BOOL found) {
+            if (!found) return close(nil, [NSString stringWithFormat:@"no icon named %@", icon]);
+            [button accessibilityPerformPress];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(icon, nil); });
+        });
+    });
+}
+
+__attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPReplyBlock reply) {
+    DPWantDepth = [req[@"depth"] isKindOfClass:NSNumber.class] ? [req[@"depth"] integerValue] : -1;
+    NSString *cmd = req[@"cmd"], *tab = [req[@"tab"] isKindOfClass:NSString.class] ? req[@"tab"] : nil;
+    if ([cmd isEqualToString:@"rows"]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSView *row in DPAllTabRows()) {
+            NSString *title = DPRowTitle(row);
+            if (title) [out addObject:@{ @"title": title, @"depth": @(DPGroupDepth(row)), @"hidden": @(row.isHiddenOrHasHiddenAncestor) }];
+        }
+        return reply(out, nil);
+    }
+    // Diagnostic: how many views of each class the Dia windows hold. No titles, no page content.
+    if ([cmd isEqualToString:@"classes"]) {
+        NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+        __block void (^walk)(NSView *) = nil;
+        __weak __block void (^weakWalk)(NSView *) = nil;
+        weakWalk = walk = ^(NSView *v) {
+            NSString *name = NSStringFromClass(v.class);
+            counts[name] = @(counts[name].integerValue + 1);
+            for (NSView *sub in v.subviews) weakWalk(sub);
+        };
+        for (NSWindow *window in NSApp.windows)
+            if (DPIsKind(window, DPDiaWindow) && window.contentView) walk(window.contentView);
+        return reply(counts, nil);
+    }
+    // Diagnostic: the sidebar's collection view items in order, with kind and frame. No titles.
+    if ([cmd isEqualToString:@"cells"]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSWindow *window in NSApp.windows) {
+            if (!window.isVisible || !DPIsKind(window, DPDiaWindow)) continue;
+            NSView *cv = DPFindView(window.contentView, ^BOOL(NSView *v) { return [v isKindOfClass:NSCollectionView.class] && [NSStringFromClass(v.class) containsString:@"Tab"]; });
+            if (!cv) cv = DPFindView(window.contentView, ^BOOL(NSView *v) { return [v isKindOfClass:NSCollectionView.class]; });
+            NSCollectionView *c = (NSCollectionView *)cv;
+            if (!c) continue;
+            NSMutableArray *items = [NSMutableArray array];
+            NSInteger total = 0;
+            for (NSInteger sec = 0; sec < c.numberOfSections; sec++) total += [c numberOfItemsInSection:sec];
+            NSArray *paths = [c.indexPathsForVisibleItems.allObjects sortedArrayUsingSelector:@selector(compare:)];
+            for (NSIndexPath *ip in paths) {
+                NSCollectionViewItem *item = [c itemAtIndexPath:ip];
+                NSView *tabv = DPFindView(item.view, ^BOOL(NSView *v) { return DPIsKind(v, DPDiaTabView) || DPIsKind(v, DPDiaTabGroupCell); });
+                NSString *kind = !tabv ? NSStringFromClass(item.view.subviews.firstObject.class ?: item.view.class) : DPIsKind(tabv, DPDiaTabView) ? @"tab" : @"group";
+                NSRect f = tabv ? [tabv convertRect:tabv.bounds toView:c] : item.view.frame;
+                [items addObject:[NSString stringWithFormat:@"%ld.%ld %@ x=%.0f y=%.0f w=%.0f h=%.0f", (long)ip.section, (long)ip.item, kind, f.origin.x, f.origin.y, f.size.width, f.size.height]];
+            }
+            [out addObject:@{ @"class": NSStringFromClass(c.class), @"sections": @(c.numberOfSections), @"total": @(total), @"visible": items }];
+        }
+        return reply(out, nil);
+    }
+    // Diagnostic: the class chain above one tab row, with frames. No titles.
+    if ([cmd isEqualToString:@"ancestry"]) {
+        NSView *row = tab ? DPTabRow(tab) : DPAllTabRows().firstObject;
+        if (!row) return reply(nil, @"no row");
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSView *v = row; v && out.count < 25; v = v.superview)
+            [out addObject:[NSString stringWithFormat:@"%@ %@", NSStringFromClass(v.class), NSStringFromRect(v.frame)]];
+        return reply(out, nil);
+    }
+    // Diagnostic: Dia's windows, class and size only.
+    if ([cmd isEqualToString:@"windows"]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSWindow *w in NSApp.windows)
+            [out addObject:[NSString stringWithFormat:@"%@ visible=%d alpha=%.1f %@", NSStringFromClass(w.class), w.isVisible, w.alphaValue, NSStringFromSize(w.frame.size)]];
+        return reply(out, nil);
+    }
+    // Diagnostic: a tab's menu both ways, top-level titles only.
+    if ([cmd isEqualToString:@"tabmenus"]) {
+        NSView *row = DPTabRow(tab);
+        if (!row) return reply(nil, @"no row");
+        NSMutableArray *b = [NSMutableArray array];
+        NSMenu *m = DPMenuOfView(row);
+        for (NSMenuItem *i in m.itemArray) if (!i.isSeparatorItem && !i.submenu)
+            [b addObject:[NSString stringWithFormat:@"%@ -> %@ %@", i.title, i.target ? NSStringFromClass([i.target class]) : @"nil", NSStringFromSelector(i.action)]];
+        return reply(@{ @"delegate": m.delegate ? NSStringFromClass([m.delegate class]) : @"nil", @"menuClass": NSStringFromClass(m.class), @"items": b }, nil);
+    }
+    if ([cmd isEqualToString:@"focus"]) {
+        NSWindow *w = DPSidebarWindow(tab);
+        NSResponder *r = w.firstResponder;
+        return reply(@{ @"active": @(NSApp.isActive), @"window": w.title ?: @"", @"firstResponder": r ? NSStringFromClass(r.class) : @"" }, nil);
+    }
+    if (!tab) return reply(nil, @"tab is required");
+    if ([cmd isEqualToString:@"nest"]) return DPNest(tab, reply);
+    if ([cmd isEqualToString:@"icon"]) return DPIcon(tab, [req[@"icon"] isKindOfClass:NSString.class] ? req[@"icon"] : @"circlesInHexagon", [req[@"clear"] boolValue], reply);
+    if ([cmd isEqualToString:@"items"] || [cmd isEqualToString:@"run"]) {
+        NSString *error = nil;
+        NSString *kind = req[@"kind"] ?: @"tab";
+        if ([cmd isEqualToString:@"items"]) {
+            NSMenu *menu = DPMenuFor(kind, tab, &error);
+            if (!menu) return reply(nil, error);
+            NSMutableArray *out = [NSMutableArray array];
+            DPListItems(menu, @"", out);
+            return reply(out, nil);
+        }
+        NSMenuItem *item = DPItemFor(kind, tab, req[@"item"] ?: @"", &error);
+        if (!item) return reply(nil, error);
+        NSWindow *window = DPSidebarWindow(tab);
+        NSResponder *before = window.firstResponder;
+        NSString *ran = item.title;
+        DPRunItem(item);
+        DPRestoreFocus(window, before);
+        return reply(@{ @"ran": ran }, nil);
+    }
+    reply(nil, [NSString stringWithFormat:@"unknown cmd %@", cmd]);
+}
+

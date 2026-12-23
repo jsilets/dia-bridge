@@ -19,7 +19,8 @@ Status: early. The tab, page and handoff tools pass tests against a fake extensi
 | `server/daemon.ts` | One daemon. It listens on `127.0.0.1:8765/ws` for the extension (only `chrome-extension://` origins) and on `daemon.sock` (mode 0600) for clients. |
 | `server/mcp.ts` | An MCP stdio server. It starts the daemon when it is not running. |
 | `server/cli.ts` | The `dia-bridge` CLI. Each tool is a subcommand. |
-| `tweak/AgentHost/` | A local [DiaTweaks](https://github.com/JaceThings/DiaTweaks) tweak that runs inside Dia. It runs sidebar menu items (group icon, nested group, Separate Tabs, color, Move to) from code without showing a menu. It listens on `~/Library/Application Support/dia-bridge/host.sock`. |
+| `tweak/AgentHost/` | A local [DiaTweaks](https://github.com/JaceThings/DiaTweaks) tweak that runs inside Dia. It listens on `~/Library/Application Support/dia-bridge/host.sock` and loads the core. It also catches a group's menu before Dia shows it. |
+| `core/` | The sidebar commands (rows, menus, nest, icon). AgentHost loads them as a dylib. `scripts/build-core` builds a new core and loads it into the running Dia, with no relaunch. |
 | `tools/` | Swift helpers from the research: background clicks, Accessibility presses, window order checks. |
 
 ## What we measured
@@ -27,6 +28,9 @@ Status: early. The tab, page and handoff tools pass tests against a fake extensi
 - A Dia menu on screen always brings Dia's window to the front. This is AppKit behavior: a plain test app does the same. A menu item run from code shows no menu.
 - Popovers, such as the icon picker, do not bring the window to the front.
 - Dia's sidebar ignores background left clicks. It accepts a background right-click on a group header.
+- Dia 1.63 draws the sidebar as one flat collection view. An open group is one tall cell, and its tabs are cells laid over it. Only rows on screen have views.
+- Dia builds a group's menu in `rightMouseDown:` and shows it at once. A tab row's `rightMouseDown:` shows a real menu through AppKit's own path, so the core never sends one to a tab row.
+- A menu item holds its menu weakly. The menu must stay alive while the item runs, or the run does nothing.
 - `chrome.tabGroups` is flat. It cannot nest groups or set an icon ("Unexpected property: 'icon'").
 
 ## Set up
