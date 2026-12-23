@@ -18,8 +18,9 @@ export const state = {
   work: new Map<number, WorkRecord>(),               // tabs an agent is working on, and how to put them back
   agentGroups: new Map<string, number>(),            // `${agent}:${windowId}` -> groupId for tabs the agent opened
   handoffs: new Map<string, { message: string; done: boolean; tabId?: number; created: number }>(),
+  agentWindows: new Set<number>(),                   // Chromium window ids of the hidden agent window, one per profile
 };
-type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string };
+type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened" | "hidden"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string };
 
 export function agentLabel(agent: string): string {
   const a = agent.toLowerCase();
@@ -182,6 +183,11 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
   state.refs.delete(tabId);
   if (!rec) return { tabId, restored: "nothing to restore" };
   state.work.delete(tabId);
+  if (rec.mode === "hidden") {
+    // The user cannot see the hidden agent window, so its tabs always close.
+    await call(ctx, "tabs.remove", tabId).catch(() => {});
+    return { tabId, restored: "closed the tab in the hidden agent window" };
+  }
   if (rec.mode === "opened") {
     if (closeOpened) { await call(ctx, "tabs.remove", tabId).catch(() => {}); return { tabId, restored: "closed the tab the agent opened" }; }
     return { tabId, restored: "left the agent's tab open in its group" };
@@ -201,6 +207,44 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
   await call(ctx, "tabs.ungroup", [tabId]);
   await call(ctx, "tabs.move", tabId, { index: rec.index }).catch(() => {});
   return { tabId, restored: "ungrouped, back at its old place" };
+}
+
+// ---------- other spaces ----------
+// Dia keeps one tab list per space. The user's window shows one space; the hidden agent window
+// (made by the AgentHost core) can show any other one, with the same Chromium profile and logins.
+const noHash = (u: string) => (u ?? "").replace(/#.*$/, "");
+
+async function spaceTabs(space?: string, titles = false) {
+  return hostCall("spacetabs", { ...(space ? { space } : {}), titles }) as Promise<any[]>;
+}
+
+async function agentWindowFor(space: string): Promise<number> {
+  const r = await hostCall("agentspace", { space }, 20000);
+  if (!Number.isInteger(r?.chromeWindowId)) throw new Error(`the agent window has no Chromium window for ${space}`);
+  state.agentWindows.add(r.chromeWindowId);
+  return r.chromeWindowId;
+}
+
+async function openInSpace(ctx: Ctx, a: any) {
+  let space: string | undefined = a.space, url: string | undefined = a.url, diaTab: any;
+  if (a.diaTabId) {
+    for (const s of await spaceTabs()) for (const t of s.tabs) if (t.id === a.diaTabId) { diaTab = t; space = s.space; }
+    if (!diaTab) throw new Error(`no Dia tab with id ${a.diaTabId} (get ids from space_tabs)`);
+    url = diaTab.url;
+    // A tab that Chromium has loaded can be used in place, also in a space the user is not looking at.
+    // Dia gives no direct link from its tab id to Chromium's, so the match is by URL, and only a unique match counts.
+    const loaded = (await call(ctx, "tabs.query", {})).filter((t: any) => !state.agentWindows.has(t.windowId) && noHash(t.url) === noHash(url!));
+    if (loaded.length === 1) return { tabId: loaded[0].id, space, where: "loaded in the user's window", matchedBy: "url" };
+  }
+  if (!space || !url) throw new Error("give diaTabId, or space and url");
+  const windowId = await agentWindowFor(space);
+  const reuse = (await call(ctx, "tabs.query", { windowId })).find((t: any) => noHash(t.url) === noHash(url!) && state.work.get(t.id)?.mode === "hidden");
+  if (reuse) return { tabId: reuse.id, space, where: "hidden agent window" };
+  const tab = await call(ctx, "tabs.create", { windowId, url, active: true });
+  await call(ctx, "tabs.update", tab.id, { autoDiscardable: false });
+  state.work.set(tab.id, { agent: ctx.agent, mode: "hidden", originalGroup: -1, index: tab.index, windowId, agentGroup: -1 });
+  const done = await waitLoaded(ctx, tab.id);
+  return { tabId: tab.id, space, where: "hidden agent window", url: done.url };
 }
 
 // ---------- the tools ----------
@@ -236,6 +280,18 @@ export const TOOLS: Tool[] = [
       const done = await waitLoaded(ctx, tab.id);
       return { tabId: tab.id, title: done.title, url: done.url, groupId: g };
     } },
+  { name: "space_tabs", description: "List the tabs of every Dia space (also spaces the user is not looking at) by Dia tab id and url. Titles only with titles=true, because they are the user's data.",
+    input: { space: str("Only this space, such as GridLink"), query: str("Only tabs whose url or title contains this text"), titles: bool("Include titles") },
+    async run(_ctx, a) {
+      const q = (a.query ?? "").toLowerCase();
+      return (await spaceTabs(a.space, true)).map((s: any) => ({ space: s.space, userIsHere: s.shown,
+        tabs: s.tabs.filter((t: any) => !q || `${t.title} ${t.url}`.toLowerCase().includes(q))
+          .map((t: any) => ({ diaTabId: t.id, url: t.url, pinned: t.pinned, favorite: t.favorite, ...(a.titles ? { title: t.title } : {}) })) }))
+        .filter((s: any) => !q || s.tabs.length);
+    } },
+  { name: "open_in_space", description: "Get a tabId for a Dia tab in any space, without switching the user's space or bringing Dia forward. Give diaTabId from space_tabs, or space and url for a new page. A loaded tab is used in place. Otherwise the page opens in a hidden agent window in that space, with the same logins. finish closes hidden tabs.",
+    input: { diaTabId: str("Dia tab id from space_tabs"), space: str("Space name, such as GridLink"), url: str("URL to open in that space") },
+    run: (ctx, a) => openInSpace(ctx, a) },
   { name: "debug_call_on", description: "Debug only: run one tabs/tabGroups/windows API call on one extension connection, by index from status.profiles.",
     input: { index: num("Connection index"), path: str("API path such as tabs.create"), args: { type: "array", description: "Arguments" } }, required: ["index", "path"],
     async run(ctx, a) { const args = typeof a.args === "string" ? JSON.parse(a.args) : a.args ?? []; return ctx.ext.call("callOn", [a.index, a.path, args]); } },

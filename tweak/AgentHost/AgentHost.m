@@ -21,7 +21,7 @@
 
 extern DPPatch DPAgentHost;
 
-static NSString *const DPHostVersion = @"0.4";
+static NSString *const DPHostVersion = @"0.5";
 
 typedef void (^DPReplyBlock)(id res, NSString *err);
 
@@ -119,7 +119,12 @@ static NSString *DPSocketPath(void) {
 }
 
 static void DPReply(int fd, NSDictionary *reply) {
-    NSMutableData *data = [[NSJSONSerialization dataWithJSONObject:reply options:0 error:nil] mutableCopy];
+    // An unencodable value throws in NSJSONSerialization, and an uncaught throw aborts Dia.
+    NSData *json = nil;
+    @try { if ([NSJSONSerialization isValidJSONObject:reply]) json = [NSJSONSerialization dataWithJSONObject:reply options:0 error:nil]; }
+    @catch (NSException *e) {}
+    if (!json) json = [@"{\"ok\":false,\"error\":\"the reply was not valid JSON\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *data = [json mutableCopy];
     [data appendBytes:"\n" length:1];
     const uint8_t *bytes = data.bytes;
     size_t left = data.length;

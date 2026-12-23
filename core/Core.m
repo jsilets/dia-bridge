@@ -2,9 +2,10 @@
 // time, so a change here needs no Dia relaunch. Build and load it with scripts/build-core.
 #import "StdPatch/StdPatch.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <os/log.h>
 
-static NSString *const DPCoreVersionString = @"0.5.0";
+static NSString *const DPCoreVersionString = @"0.7.0";
 
 typedef void (^DPReplyBlock)(id res, NSString *err);
 
@@ -15,6 +16,8 @@ typedef struct {
 } DPHostAPI;
 
 static DPHostAPI DPAPI;
+
+id DPBrowserOfWindow(NSWindow *window);  // DiaPatches: the ArcBrowser behind a window's current space
 
 // NSPopover show calls go through this hook. It is installed once per process; an old core stays
 // loaded after a reload, so the hook's code stays valid.
@@ -48,9 +51,157 @@ static void DPInstallPopoverHook(void) {
     DPPopoverShowOriginal = method_setImplementation(m, (IMP)DPPopover_show);
 }
 
+#pragma mark - The agent window: a Dia window the user never sees
+
+static void DPPoll(double seconds, BOOL (^check)(void), void (^done)(BOOL ok));
+
+// While DPHidingNewWindow is set, a Dia window that Dia tries to show goes to the back, fully
+// transparent and deaf to the mouse, and Dia may not activate itself. The window is still a real
+// Dia window, so it has its own space and selection and keeps pages loaded.
+static BOOL DPHidingNewWindow;
+static IMP DPOrigMakeKey, DPOrigOrderFront, DPOrigOrderFrontRegardless, DPOrigActivate, DPOrigActivateIgnoring, DPOrigMakeKeyWindow;
+// Selectors are unique per process, so this key stays the same across core reloads.
+#define DPAgentWindowKey ((const void *)sel_registerName("diaBridgeAgentWindow"))
+
+// Dia restores the agent window at relaunch as a plain window with the same identifier,
+// so the core keeps that identifier in a file and hides any window that has it.
+static NSString *DPAgentIDPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-bridge/agent-window.txt"];
+}
+static NSString *DPSavedAgentID(void) {
+    static NSString *cached;
+    static BOOL read;
+    if (!read) { read = YES; cached = [[NSString stringWithContentsOfFile:DPAgentIDPath() encoding:NSUTF8StringEncoding error:nil] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
+    return cached.length ? cached : nil;
+}
+static void DPSaveAgentID(NSString *ident) {
+    if (ident.length) [ident writeToFile:DPAgentIDPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    else [NSFileManager.defaultManager removeItemAtPath:DPAgentIDPath() error:nil];
+}
+
+static NSWindow *DPAgentWindow(void) {
+    NSWindow *w = objc_getAssociatedObject(NSApp, DPAgentWindowKey);
+    if (w) return w;
+    NSString *saved = DPSavedAgentID();
+    if (saved) for (NSWindow *x in NSApp.windows)
+        if ([x.identifier isEqual:saved]) { objc_setAssociatedObject(NSApp, DPAgentWindowKey, x, OBJC_ASSOCIATION_RETAIN); return x; }
+    for (NSWindow *x in NSApp.windows)  // made by an older core: the only Dia window that is hidden this way
+        if (DPIsKind(x, DPDiaWindow) && x.isVisible && x.alphaValue == 0 && x.ignoresMouseEvents) {
+            objc_setAssociatedObject(NSApp, DPAgentWindowKey, x, OBJC_ASSOCIATION_RETAIN);
+            return x;
+        }
+    return nil;
+}
+static BOOL DPIsAgentWindow(NSWindow *w) { return w && w == DPAgentWindow(); }
+// Windows that existed when the agent window was asked for. Only a window outside this set is new.
+static NSHashTable<NSWindow *> *DPKnownWindows;
+// While an agent action runs, Dia may not bring any window forward or activate itself.
+static BOOL DPAgentAction;
+static BOOL DPShouldHide(NSWindow *w) {
+    return DPIsAgentWindow(w) || (DPHidingNewWindow && DPIsKind(w, DPDiaWindow) && ![DPKnownWindows containsObject:w]);
+}
+static BOOL DPShouldBlock(NSWindow *w) { return (DPAgentAction || DPHidingNewWindow) && !DPShouldHide(w); }
+
+static void DPHide(NSWindow *w) {
+    w.alphaValue = 0;
+    w.ignoresMouseEvents = YES;
+    w.excludedFromWindowsMenu = YES;
+    [w orderBack:nil];
+}
+
+static void DPW_makeKeyAndOrderFront(NSWindow *self, SEL _cmd, id sender) {
+    if (DPShouldHide(self)) return DPHide(self);
+    if (DPShouldBlock(self)) return;
+    ((void (*)(id, SEL, id))DPOrigMakeKey)(self, _cmd, sender);
+}
+static void DPW_orderFront(NSWindow *self, SEL _cmd, id sender) {
+    if (DPShouldHide(self)) return DPHide(self);
+    if (DPShouldBlock(self)) return;
+    ((void (*)(id, SEL, id))DPOrigOrderFront)(self, _cmd, sender);
+}
+static void DPW_orderFrontRegardless(NSWindow *self, SEL _cmd) {
+    if (DPShouldHide(self)) return DPHide(self);
+    if (DPShouldBlock(self)) return;
+    ((void (*)(id, SEL))DPOrigOrderFrontRegardless)(self, _cmd);
+}
+static void DPW_makeKeyWindow(NSWindow *self, SEL _cmd) {
+    if (DPShouldHide(self) || DPShouldBlock(self)) return;
+    ((void (*)(id, SEL))DPOrigMakeKeyWindow)(self, _cmd);
+}
+static void DPA_activate(NSApplication *self, SEL _cmd) {
+    if (DPHidingNewWindow || DPAgentAction) return;
+    ((void (*)(id, SEL))DPOrigActivate)(self, _cmd);
+}
+static void DPA_activateIgnoring(NSApplication *self, SEL _cmd, BOOL flag) {
+    if (DPHidingNewWindow || DPAgentAction) return;
+    ((void (*)(id, SEL, BOOL))DPOrigActivateIgnoring)(self, _cmd, flag);
+}
+
+static void DPSwap(Class c, SEL sel, IMP imp, IMP *orig) {
+    Method m = class_getInstanceMethod(c, sel);
+    if (m) *orig = method_setImplementation(m, imp);
+}
+
+static void DPInstallWindowHooks(void) {
+    if (DPOrigMakeKey) return;
+    DPSwap(NSWindow.class, @selector(makeKeyAndOrderFront:), (IMP)DPW_makeKeyAndOrderFront, &DPOrigMakeKey);
+    DPSwap(NSWindow.class, @selector(orderFront:), (IMP)DPW_orderFront, &DPOrigOrderFront);
+    DPSwap(NSWindow.class, @selector(orderFrontRegardless), (IMP)DPW_orderFrontRegardless, &DPOrigOrderFrontRegardless);
+    DPSwap(NSWindow.class, @selector(makeKeyWindow), (IMP)DPW_makeKeyWindow, &DPOrigMakeKeyWindow);
+    DPSwap(NSApplication.class, @selector(activate), (IMP)DPA_activate, &DPOrigActivate);
+    DPSwap(NSApplication.class, @selector(activateIgnoringOtherApps:), (IMP)DPA_activateIgnoring, &DPOrigActivateIgnoring);
+}
+
+static NSMenuItem *DPMainMenuItem(NSString *menuTitle, NSString *itemTitle) {
+    NSMenu *menu = [NSApp.mainMenu itemWithTitle:menuTitle].submenu;
+    if ([menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
+    [menu update];
+    return [menu itemWithTitle:itemTitle];
+}
+
+// Makes the agent window once, and returns it. Dia's own "New Window" makes it; the hooks keep it unseen.
+static void DPEnsureAgentWindow(void (^done)(NSWindow *w, NSString *err)) {
+    NSWindow *existing = DPAgentWindow();
+    if (existing && existing.isVisible) {
+        if (!DPSavedAgentID()) DPSaveAgentID(existing.identifier);
+        return done(existing, nil);
+    }
+    NSMenuItem *item = DPMainMenuItem(@"File", @"New Window");
+    if (!item.enabled) return done(nil, @"File > New Window is not available");
+    NSSet *before = [NSSet setWithArray:NSApp.windows];
+    DPKnownWindows = [NSHashTable weakObjectsHashTable];
+    for (NSWindow *w in before) [DPKnownWindows addObject:w];
+    NSWindow *userKey = NSApp.keyWindow;
+    DPHidingNewWindow = YES;
+    [item.menu performActionForItemAtIndex:[item.menu indexOfItem:item]];
+    DPPoll(3.0, ^BOOL {
+        for (NSWindow *w in NSApp.windows)
+            if (![before containsObject:w] && DPIsKind(w, DPDiaWindow)) { objc_setAssociatedObject(NSApp, DPAgentWindowKey, w, OBJC_ASSOCIATION_RETAIN); DPHide(w); return YES; }
+        return NO;
+    }, ^(BOOL made) {
+        // Keep hiding a little longer: Dia may show the window again after its first layout.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            DPHidingNewWindow = NO;
+            if (userKey && userKey.isVisible && !userKey.isKeyWindow && NSApp.isActive) [userKey makeKeyWindow];
+            NSWindow *w = DPAgentWindow();
+            if (w) { DPHide(w); DPSaveAgentID(w.identifier); }
+            done(made ? w : nil, made ? nil : @"Dia made no new window");
+        });
+    });
+}
+
 __attribute__((visibility("default"))) NSString *DPCoreInit(const DPHostAPI *api) {
     DPAPI = *api;
     DPInstallPopoverHook();
+    DPInstallWindowHooks();
+    // A restored agent window: hide it now. Close it before Dia quits, so Dia does not restore it.
+    NSWindow *agent = DPAgentWindow();
+    if (agent && agent.alphaValue != 0) DPHide(agent);
+    static id quitObserver;
+    if (!quitObserver) quitObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillTerminateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        NSWindow *w = DPAgentWindow();
+        if (w) [w close];
+    }];
     return DPCoreVersionString;
 }
 
@@ -95,6 +246,36 @@ static NSView *DPTabRowChecked(NSString *title, NSString **error) {
 }
 
 static NSView *DPTabRow(NSString *title) { return DPTabRowChecked(title, NULL); }
+
+// Dia's own id for the tab a sidebar row shows: the tabID of its TabContentController. This is the
+// same id the scripting model gives (the "id" of a tab in any space).
+static NSString *DPRowTabID(NSView *tab) {
+    NSMutableArray *contentViews = [NSMutableArray array];
+    id views = DPSwiftValue(tab, @"contentViews");
+    if ([views isKindOfClass:NSDictionary.class]) [contentViews addObjectsFromArray:[views allValues]];
+    id coalesced = DPSwiftValue(tab, @"coalescedContentView");
+    if (coalesced) [contentViews addObject:coalesced];
+    for (id cv in contentViews) {
+        id ctrl = DPSwiftValue(DPSwiftValue(cv, @"viewModel"), @"delegate");
+        id panes = DPSwiftValue(ctrl, @"paneControllers");
+        NSArray *entries = [panes isKindOfClass:NSDictionary.class] ? [panes allValues] : ctrl ? @[ ctrl ] : @[];
+        for (id e in entries) {
+            id c = DPSwiftValue(e, @"controller") ?: e;
+            id tid = DPSwiftValue(c, @"tabID");
+            NSString *s = [tid description];
+            NSRange r = [s rangeOfString:@"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}" options:NSRegularExpressionSearch];
+            if (r.location != NSNotFound) return [s substringWithRange:r];
+        }
+    }
+    return nil;
+}
+
+static NSArray<NSView *> *DPRowsInWindow(NSWindow *window) {
+    Class kind = objc_getClass(DPDiaTabView);
+    NSMutableArray *rows = [NSMutableArray array];
+    if (kind && window.contentView) DPCollectTabs(window.contentView, kind, rows);
+    return rows;
+}
 
 // The innermost group around a tab row, and that group's header view.
 static BOOL DPIsGroup(NSView *view) { return DPIsKind(view, DPDiaTabGroupView) || DPIsKind(view, DPDiaTabGroupCell); }
@@ -358,7 +539,36 @@ static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply
     });
 }
 
+static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply);
+
+// Makes a value safe for NSJSONSerialization. The host writes replies with it, and an
+// unencodable value (an NSUUID, an NSValue) throws there and crashes Dia. Measured 2026-12-23.
+static id DPJSONSafe(id v) {
+    if (!v || v == NSNull.null) return NSNull.null;
+    if ([v isKindOfClass:NSString.class]) return v;
+    if ([v isKindOfClass:NSNumber.class]) {
+        double d = [v doubleValue];
+        return (isnan(d) || isinf(d)) ? NSNull.null : v;
+    }
+    if ([v isKindOfClass:NSUUID.class]) return [v UUIDString];
+    if ([v isKindOfClass:NSArray.class]) {
+        NSMutableArray *a = [NSMutableArray array];
+        for (id x in v) [a addObject:DPJSONSafe(x)];
+        return a;
+    }
+    if ([v isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        [v enumerateKeysAndObjectsUsingBlock:^(id k, id x, BOOL *stop) { d[[k description]] = DPJSONSafe(x); }];
+        return d;
+    }
+    return [v description];
+}
+
 __attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPReplyBlock reply) {
+    DPCoreHandleInner(req, ^(id result, NSString *error) { reply(result ? DPJSONSafe(result) : nil, error); });
+}
+
+static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     DPWantDepth = [req[@"depth"] isKindOfClass:NSNumber.class] ? [req[@"depth"] integerValue] : -1;
     NSString *cmd = req[@"cmd"], *tab = [req[@"tab"] isKindOfClass:NSString.class] ? req[@"tab"] : nil;
     if ([cmd isEqualToString:@"rows"]) {
@@ -540,6 +750,171 @@ __attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPRe
             [out addObject:[NSString stringWithFormat:@"%@ -> %@", k, obj ? NSStringFromClass([obj class]) : @"nil"]];
             if (!obj) break;
         }
+        return reply(out, nil);
+    }
+    if ([cmd isEqualToString:@"agentwindow"]) {
+        return DPEnsureAgentWindow(^(NSWindow *w, NSString *err) {
+            if (!w) return reply(nil, err);
+            reply(@{ @"window": @(w.windowNumber), @"alpha": @(w.alphaValue), @"key": @(w.isKeyWindow), @"windows": @(NSApp.windows.count) }, nil);
+        });
+    }
+    if ([cmd isEqualToString:@"windowids"]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSWindow *w in NSApp.windows) if (DPIsKind(w, DPDiaWindow))
+            [out addObject:[NSString stringWithFormat:@"%ld identifier=%@ agent=%d visible=%d", (long)w.windowNumber, w.identifier ?: @"", DPIsAgentWindow(w), w.isVisible]];
+        for (id sw in [NSApp valueForKey:@"appleScriptWindows"]) [out addObject:[NSString stringWithFormat:@"script %@", [sw valueForKey:@"windowId"]]];
+        return reply(out, nil);
+    }
+    // Selects a tab, by Dia id, in the agent window only. The tab loads there; the user's window
+    // keeps its space and its selected tab. Dia's scripted focus runs with all window raising blocked.
+    if ([cmd isEqualToString:@"agentfocus"]) {
+        NSString *tid = req[@"id"];
+        return DPEnsureAgentWindow(^(NSWindow *w, NSString *err) {
+            if (!w) return reply(nil, err);
+            id sw = nil;
+            for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:w.identifier]) sw = x;
+            if (!sw) return reply(nil, @"no scripting window for the agent window");
+            id target = nil; NSString *space = nil;
+            for (id p in [sw valueForKey:@"appleScriptProfiles"])
+                for (id t in [p valueForKey:@"appleScriptTabs"]) if ([[t valueForKey:@"tabId"] isEqual:tid]) { target = t; space = [p valueForKey:@"name"]; }
+            if (!target) {
+                NSMutableArray *seen = [NSMutableArray array];
+                for (id p in [sw valueForKey:@"appleScriptProfiles"]) {
+                    NSArray *ts = [p valueForKey:@"appleScriptTabs"];
+                    id first = ts.firstObject;
+                    [seen addObject:[NSString stringWithFormat:@"%@:%lu firstIdClass=%@", [p valueForKey:@"name"], (unsigned long)ts.count, first ? NSStringFromClass([[first valueForKey:@"tabId"] class]) : @"-"]];
+                }
+                return reply(nil, [NSString stringWithFormat:@"no tab with id %@ in agent window (%@)", tid, [seen componentsJoinedByString:@", "]]);
+            }
+            NSWindow *userKey = NSApp.keyWindow;
+            NSResponder *userResponder = userKey.firstResponder;
+            DPAgentAction = YES;
+            @try { ((void (*)(id, SEL, id))objc_msgSend)(target, @selector(focus:), nil); }
+            @catch (NSException *e) { DPAgentAction = NO; return reply(nil, e.reason ?: e.name); }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                DPAgentAction = NO;
+                if (userKey && userKey.firstResponder != userResponder && userResponder) [userKey makeFirstResponder:userResponder];
+                id now = nil;
+                for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:w.identifier]) now = x;
+                reply(@{ @"space": space ?: @"", @"agentSpace": [[now valueForKey:@"activeProfile"] valueForKey:@"name"] ?: @"",
+                         @"agentActiveTab": [[now valueForKey:@"activeTab"] valueForKey:@"tabId"] ?: @"" }, nil);
+            });
+        });
+    }
+    // No "wake by selecting the tab in the user's window": measured, it shows the other space for
+    // about 300 ms and brings Dia to the front, even with screen updates disabled.
+    // Every tab of every space in the user's window, from Dia's scripting model, by Dia tab id.
+    // Titles only when asked, because they are the user's private data.
+    if ([cmd isEqualToString:@"spacetabs"]) {
+        NSWindow *agent = DPAgentWindow();
+        BOOL titles = [req[@"titles"] boolValue];
+        NSMutableArray *out = [NSMutableArray array];
+        for (id sw in [NSApp valueForKey:@"appleScriptWindows"]) {
+            NSString *wid = [sw valueForKey:@"windowId"];
+            if (agent && [agent.identifier isEqual:wid]) continue;
+            NSString *shown = [[sw valueForKey:@"activeProfile"] valueForKey:@"name"];
+            for (id p in [sw valueForKey:@"appleScriptProfiles"]) {
+                NSString *name = [p valueForKey:@"name"];
+                if (req[@"space"] && ![req[@"space"] isEqual:name]) continue;
+                NSMutableArray *tabs = [NSMutableArray array];
+                for (id t in [p valueForKey:@"appleScriptTabs"]) {
+                    NSMutableDictionary *d = [@{ @"id": [t valueForKey:@"tabId"] ?: @"", @"url": [t valueForKey:@"URL"] ?: @"",
+                                                 @"pinned": [t valueForKey:@"isPinned"] ?: @NO, @"favorite": [t valueForKey:@"isFavorite"] ?: @NO,
+                                                 @"focused": [t valueForKey:@"isFocused"] ?: @NO } mutableCopy];
+                    if (titles) d[@"title"] = [t valueForKey:@"title"] ?: @"";
+                    [tabs addObject:d];
+                }
+                [out addObject:@{ @"window": wid ?: @"", @"space": name ?: @"", @"spaceID": DPSwiftValue(p, @"spaceID") ?: @"",
+                                  @"shown": @([name isEqual:shown]), @"tabs": tabs }];
+            }
+        }
+        return reply(out, nil);
+    }
+    // Shows a space in the agent window only, and returns the Chromium window id of that space's
+    // browser there, so the extension can open tabs in it. The user's window keeps its space.
+    if ([cmd isEqualToString:@"agentspace"]) {
+        NSString *want = req[@"space"];
+        return DPEnsureAgentWindow(^(NSWindow *w, NSString *err) {
+            if (!w) return reply(nil, err);
+            id sw = nil;
+            for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:w.identifier]) sw = x;
+            id profile = nil;
+            for (id p in [sw valueForKey:@"appleScriptProfiles"]) if ([[p valueForKey:@"name"] isEqual:want]) profile = p;
+            if (!profile) return reply(nil, [NSString stringWithFormat:@"no space named %@", want]);
+            void (^finish)(void) = ^{
+                id fresh = nil;
+                for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:w.identifier]) fresh = x;
+                id browser = DPBrowserOfWindow(w);
+                // ArcSessionID wraps Chromium's SessionID, which is the extension's window id.
+                id sidObj = [browser respondsToSelector:@selector(sessionId)] ? [browser valueForKey:@"sessionId"] : nil;
+                id sid = [sidObj respondsToSelector:@selector(identifier)] ? [sidObj valueForKey:@"identifier"] : nil;
+                reply(@{ @"space": [[fresh valueForKey:@"activeProfile"] valueForKey:@"name"] ?: @"", @"chromeWindowId": sid ?: NSNull.null, @"hidden": @(w.alphaValue == 0) }, nil);
+            };
+            if ([[[sw valueForKey:@"activeProfile"] valueForKey:@"name"] isEqual:want]) return finish();
+            DPAgentAction = YES;
+            @try { ((void (*)(id, SEL, id))objc_msgSend)(profile, @selector(focus:), nil); } @catch (NSException *e) {}
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                DPAgentAction = NO;
+                DPHide(w);
+                finish();
+            });
+        });
+    }
+    // Rows in the agent window: Dia tab id and depth, no titles.
+    if ([cmd isEqualToString:@"agentrows"]) {
+        NSWindow *w = DPAgentWindow();
+        if (!w) return reply(nil, @"no agent window");
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSView *row in DPRowsInWindow(w)) [out addObject:@{ @"id": DPRowTabID(row) ?: @"", @"depth": @(DPGroupDepth(row)) }];
+        return reply(out, nil);
+    }
+    if ([cmd isEqualToString:@"agentwindow_close"]) {
+        NSWindow *w = DPAgentWindow();
+        // After a relaunch Dia restores the agent window as a plain visible window, so the
+        // caller can name it by its identifier. It must not be the only Dia window.
+        if (req[@"identifier"]) {
+            w = nil;
+            NSInteger dia = 0;
+            for (NSWindow *x in NSApp.windows) {
+                if ([x.identifier isEqual:req[@"identifier"]]) w = x;
+                if (x.isVisible && [x.identifier length] == 36) dia++;
+            }
+            if (w && dia < 2) return reply(nil, @"refused: that is the only Dia window");
+        }
+        if (!w) return reply(@{ @"closed": @NO }, nil);
+        w.alphaValue = 0;
+        objc_setAssociatedObject(NSApp, DPAgentWindowKey, nil, OBJC_ASSOCIATION_RETAIN);
+        DPSaveAgentID(nil);
+        [w performClose:nil];
+        if (w.isVisible) [w close];
+        return reply(@{ @"closed": @YES }, nil);
+    }
+    // Diagnostic: the items of one main-menu menu, with their action and target class.
+    if ([cmd isEqualToString:@"mainmenu"]) {
+        NSMenu *menu = [NSApp.mainMenu itemWithTitle:req[@"menu"] ?: @"File"].submenu;
+        if ([menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
+        [menu update];
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSMenuItem *i in menu.itemArray) if (!i.isSeparatorItem)
+            [out addObject:[NSString stringWithFormat:@"%@ -> %@ %@ enabled=%d", i.title, i.target ? NSStringFromClass([i.target class]) : @"(responder chain)", NSStringFromSelector(i.action), i.enabled]];
+        return reply(out, nil);
+    }
+    // Diagnostic: every class whose own instance methods include a selector that contains `match`.
+    if ([cmd isEqualToString:@"findsel"]) {
+        NSString *match = req[@"match"] ?: @"";
+        unsigned n = 0;
+        Class *all = objc_copyClassList(&n);
+        NSMutableArray *out = [NSMutableArray array];
+        for (unsigned i = 0; i < n && out.count < 40; i++) {
+            unsigned k = 0;
+            Method *ms = class_copyMethodList(all[i], &k);
+            for (unsigned j = 0; j < k; j++) {
+                NSString *sel = NSStringFromSelector(method_getName(ms[j]));
+                if ([sel containsString:match]) [out addObject:[NSString stringWithFormat:@"%s -%@", class_getName(all[i]), sel]];
+            }
+            free(ms);
+        }
+        free(all);
         return reply(out, nil);
     }
     // Diagnostic: every loaded class with an ivar whose name contains `match`.

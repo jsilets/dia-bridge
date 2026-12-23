@@ -69,6 +69,7 @@ bun server/cli.ts click --tabId 123 --ref e5
 | `status` | Shows if the extension and AgentHost are connected, and if you stopped agents. |
 | `tabs_list`, `groups_list` | List tabs and groups. |
 | `tab_open` | Opens a background tab in the agent's group. |
+| `space_tabs`, `open_in_space` | List the tabs of every space by Dia tab id, and get a `tabId` for one in any space. You stay in your space. |
 | `work_on_tab`, `finish` | Mark one of your tabs as in use, then put it back where it was. In your group, the agent makes a nested group. It never edits your group. |
 | `navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `read_text`, `evaluate`, `wait_for`, `screenshot` | Read and use a page by element refs (`e5`), in a background tab. |
 | `handoff`, `handoff_wait` | Ask you to do a step only you can do (CAPTCHA, 2FA). |
@@ -94,8 +95,22 @@ bun test
 - `make new tab` in another space switches the window to that space.
 - `focus` brings Dia's window to the front. Dia's own definition says so: "bringing its window forward if needed". Never use it, except for a handoff.
 - Setting a sleeping tab's `URL` from a script does nothing. `execute` needs the `--enable-applescript-javascript` launch flag.
-- The extension runs in the Personal profile and in one hidden profile, whose window is not on screen. It does not run in the other spaces yet.
-- Open problem: wake a sleeping tab in another space without a space switch.
+- Dia has 2 Chromium profiles here: GridLink, and Personal. The GrapeFruit and ThrillEats spaces use the Personal profile. The extension runs in both profiles.
+- Each Dia window keeps its own tab list per space. A cross-window `move` fails with "Dia couldn't move the tab to the requested profile".
+- A wake by a short space switch in your window does not pass. Measured: it showed the other space for about 300 ms and brought Dia to the front, also with screen updates disabled.
+
+How `open_in_space` works:
+
+1. `space_tabs` reads the scripting model. It gives each tab's Dia id, space and url. Titles come only when asked.
+2. When Chromium has the tab loaded, the agent uses it in place, also in a space you do not look at. Dia gives no direct link from its tab id to Chromium's tab id, so the match is by url. Only a unique match counts.
+3. Otherwise the core shows that space in a hidden agent window. The window is a real Dia window, made with File > New Window. Hooks keep it at alpha 0, behind all windows, deaf to the mouse, and stop Dia from activating. It uses the same Chromium profile, so it has the same logins as the space.
+4. The core reports the Chromium window id of that space in the agent window (`ArcBrowser.sessionId.identifier`). The extension opens the page there. `finish` closes the tab.
+
+Measured on 2026-12-23: the agent window switched spaces 3 times, and it opened and read a GridLink page. Your window had 0 px change, and T3 Code stayed on top in every frame.
+
+The agent window and a relaunch: Dia restores the agent window at relaunch as a plain visible window. The core keeps the window's identifier in `agent-window.txt`, hides that window when it loads, and closes it before Dia quits.
+
+An unencodable reply (an `NSUUID`, an `ArcSessionID`) once crashed Dia, because `NSJSONSerialization` throws and Dia aborts on an uncaught exception. The core now converts every reply to plain JSON. The host checks the reply too, from host 0.5.
 
 ## Install the tweak
 
