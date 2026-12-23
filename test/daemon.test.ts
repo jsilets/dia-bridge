@@ -1,0 +1,155 @@
+// Runs the real daemon against a fake Dia extension, and calls it the way the CLI and MCP server do.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const home = mkdtempSync(join(tmpdir(), "dbt-"));
+const PORT = 18765;
+process.env.DIA_BRIDGE_HOME = home;
+process.env.DIA_BRIDGE_PORT = String(PORT);
+const { callTool } = await import("../server/client");
+
+// ---- a fake Dia: tabs, groups, and a page with one button and one text box ----
+type Tab = { id: number; title: string; url: string; groupId: number; index: number; windowId: number; active: boolean; status: string; autoDiscardable?: boolean };
+const tabs: Tab[] = [
+  { id: 1, title: "User's doc", url: "https://doc.test/", groupId: -1, index: 0, windowId: 9, active: true, status: "complete" },
+  { id: 2, title: "Form", url: "https://form.test/", groupId: -1, index: 1, windowId: 9, active: false, status: "complete" },
+];
+const groups = new Map<number, any>();
+let nextGroup = 100, nextTab = 10;
+const cdpLog: any[] = [];
+let ext: WebSocket;
+
+function tabsCall(path: string, args: any[]): any {
+  const [a, b] = args;
+  switch (path) {
+    case "tabs.query": return tabs.filter(t => (a?.active ? t.active : true));
+    case "tabs.get": { const t = tabs.find(t => t.id === a); if (!t) throw new Error("No tab"); return t; }
+    case "tabs.create": { const t: Tab = { id: nextTab++, title: a.url, url: a.url, groupId: -1, index: tabs.length, windowId: a.windowId ?? 9, active: !!a.active, status: "complete" }; tabs.push(t); return t; }
+    case "tabs.update": { const t = tabs.find(t => t.id === a)!; Object.assign(t, b); return t; }
+    case "tabs.group": { const g = a.groupId ?? nextGroup++; if (!groups.has(g)) groups.set(g, { id: g, title: "", color: "grey" }); for (const id of a.tabIds) tabs.find(t => t.id === id)!.groupId = g; return g; }
+    case "tabs.ungroup": for (const id of a) tabs.find(t => t.id === id)!.groupId = -1; return;
+    case "tabs.move": { const t = tabs.find(t => t.id === a)!; t.index = b.index; return t; }
+    case "tabs.remove": tabs.splice(tabs.findIndex(t => t.id === a), 1); return;
+    case "tabGroups.update": Object.assign(groups.get(a), b); return groups.get(a);
+    case "tabGroups.query": return [...groups.values()];
+  }
+  throw new Error(`fake: ${path}`);
+}
+
+function cdpCall(tabId: number, method: string, params: any) {
+  cdpLog.push({ tabId, method, params });
+  if (method === "Accessibility.getFullAXTree") return { nodes: [
+    { role: { value: "heading" }, name: { value: "Vendor signup" } },
+    { role: { value: "textbox" }, name: { value: "Email" }, backendDOMNodeId: 41 },
+    { role: { value: "button" }, name: { value: "Submit" }, backendDOMNodeId: 42 },
+    { role: { value: "generic" }, name: { value: "" }, ignored: true },
+  ] };
+  if (method === "DOM.getBoxModel") return { model: { content: [100, 200, 140, 200, 140, 220, 100, 220] } };
+  return {};
+}
+
+beforeAll(async () => {
+  Bun.spawn([process.execPath, join(import.meta.dir, "../server/daemon.ts")], { env: { ...process.env }, stdout: "ignore", stderr: "inherit" });
+  for (let i = 0; i < 50; i++) { await Bun.sleep(100); try { await fetch(`http://127.0.0.1:${PORT}/`); break; } catch {} }
+  ext = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers: { Origin: "chrome-extension://fakeid" } } as any);
+  ext.onmessage = e => {
+    const { id, cmd, arg } = JSON.parse(String(e.data));
+    try {
+      let res: any = "ok";
+      if (cmd === "call") res = tabsCall(arg[0], arg[1]);
+      else if (cmd === "cdp") res = cdpCall(arg[0], arg[1], arg[2]);
+      else if (cmd === "version") res = "1.0.0";
+      ext.send(JSON.stringify({ id, ok: true, res }));
+    } catch (err: any) { ext.send(JSON.stringify({ id, ok: false, err: err.message })); }
+  };
+  await new Promise(r => (ext.onopen = r));
+  ext.send(JSON.stringify({ event: "hello", version: "1.0.0", id: "fakeid" }));
+  await Bun.sleep(100);
+});
+
+afterAll(async () => {
+  ext?.close();
+  try { await callTool("ping"); } catch {}
+  Bun.spawnSync(["pkill", "-f", join(import.meta.dir, "../server/daemon.ts")]);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test("a web page cannot connect as the extension", async () => {
+  const r = await fetch(`http://127.0.0.1:${PORT}/ws`, { headers: { Origin: "https://evil.test", Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13" } });
+  expect(r.status).toBe(403);
+});
+
+test("tabs_list shows tabs and which one the user is on", async () => {
+  const list = await callTool("tabs_list", { query: "doc" });
+  expect(list).toEqual([{ tabId: 1, title: "User's doc", url: "https://doc.test/", groupId: -1, userIsHere: true, windowId: 9 }]);
+});
+
+test("snapshot gives refs, and click hits the element's center", async () => {
+  const snap = await callTool("snapshot", { tabId: 2 });
+  expect(snap).toContain('heading "Vendor signup"');
+  expect(snap).toContain('[e1] textbox "Email"');
+  expect(snap).toContain('[e2] button "Submit"');
+  cdpLog.length = 0;
+  expect(await callTool("click", { tabId: 2, ref: "e2" })).toBe("clicked e2");
+  const press = cdpLog.find(c => c.method === "Input.dispatchMouseEvent" && c.params.type === "mousePressed");
+  expect(press.params).toMatchObject({ x: 120, y: 210, button: "left" });
+});
+
+test("type focuses the ref and inserts the text", async () => {
+  await callTool("snapshot", { tabId: 2 });
+  cdpLog.length = 0;
+  await callTool("type", { tabId: 2, ref: "e1", text: "maria@northwind.test" });
+  expect(cdpLog.map(c => c.method)).toEqual(["DOM.focus", "Input.insertText"]);
+  expect(cdpLog[0].params.backendNodeId).toBe(41);
+  expect(cdpLog[1].params.text).toBe("maria@northwind.test");
+});
+
+test("an unknown ref tells the agent to snapshot again", async () => {
+  await expect(callTool("click", { tabId: 2, ref: "e99" })).rejects.toThrow("Run snapshot again");
+});
+
+test("tab_open makes a background tab in the agent's own group", async () => {
+  const r = await callTool("tab_open", { url: "https://new.test/" }, "claude-code");
+  const tab = tabs.find(t => t.id === r.tabId)!;
+  expect(tab.active).toBe(false);
+  expect(tab.autoDiscardable).toBe(false);
+  expect(groups.get(tab.groupId)).toMatchObject({ title: "Claude · working", color: "orange" });
+  expect(tabs.find(t => t.id === 1)!.active).toBe(true);
+});
+
+test("work_on_tab wraps a loose tab, and finish puts it back", async () => {
+  const before = { ...tabs.find(t => t.id === 2)! };
+  const r = await callTool("work_on_tab", { tabId: 2 }, "codex");
+  expect(r.mode).toBe("wrapped");
+  expect(groups.get(tabs.find(t => t.id === 2)!.groupId).title).toBe("Codex · working");
+  await callTool("finish", { tabId: 2 }, "codex");
+  const after = tabs.find(t => t.id === 2)!;
+  expect({ groupId: after.groupId, index: after.index }).toEqual({ groupId: before.groupId, index: before.index });
+});
+
+test("clicking OK on the debug bar stops agents until the user resumes", async () => {
+  await callTool("snapshot", { tabId: 2 });
+  ext.send(JSON.stringify({ event: "detach", tabId: 2, reason: "canceled_by_user" }));
+  await Bun.sleep(100);
+  await expect(callTool("snapshot", { tabId: 2 })).rejects.toThrow("Stopped: the user clicked OK");
+  await callTool("resume");
+  expect(await callTool("snapshot", { tabId: 2 })).toContain("[e2]");
+});
+
+test("handoff shows a card, and handoff_wait ends when the user presses the button", async () => {
+  const h = await callTool("handoff", { message: "Solve the CAPTCHA on the Form tab" }, "claude-code");
+  const page = await (await fetch(`http://127.0.0.1:${PORT}/handoff/${h.token}`)).text();
+  expect(page).toContain("Solve the CAPTCHA on the Form tab");
+  expect(await callTool("handoff_wait", { token: h.token, timeoutSec: 1 })).toBe("still waiting: the user has not finished");
+  await fetch(`http://127.0.0.1:${PORT}/handoff/${h.token}/done`, { method: "POST", redirect: "manual" });
+  expect(await callTool("handoff_wait", { token: h.token, timeoutSec: 2 })).toBe("user is done");
+});
+
+test("a tab in the user's group needs AgentHost, and says so", async () => {
+  tabs.find(t => t.id === 1)!.groupId = 7;
+  groups.set(7, { id: 7, title: "My project", color: "purple" });
+  await expect(callTool("work_on_tab", { tabId: 1 })).rejects.toThrow("needs the AgentHost tweak");
+  expect(groups.get(7).title).toBe("My project");
+});

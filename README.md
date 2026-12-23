@@ -2,7 +2,7 @@
 
 dia-bridge lets local agents (Claude Code, Codex, Gemini, any MCP or CLI client) control the Dia browser. Agents work in background tabs and in Dia's sidebar while you keep working in Dia or in another app.
 
-Status: early. The parts below are proven one at a time. The MCP server and the CLI do not exist yet.
+Status: early. The tab, page and handoff tools pass tests against a fake extension. The sidebar tools (nested groups, group icons) are not yet tested in Dia.
 
 ## Rules every feature must pass
 
@@ -16,7 +16,9 @@ Status: early. The parts below are proven one at a time. The MCP server and the 
 | Part | What it does |
 |---|---|
 | `extension/` | An MV3 extension. It controls tabs, groups and windows, and it uses `chrome.debugger` (CDP) for background input, screenshots and the accessibility tree. |
-| `server/` | A Bun bridge on `127.0.0.1:8765`. The extension connects to `/ws`. Clients post `{cmd, arg}` to `/rpc`. |
+| `server/daemon.ts` | One daemon. It listens on `127.0.0.1:8765/ws` for the extension (only `chrome-extension://` origins) and on `daemon.sock` (mode 0600) for clients. |
+| `server/mcp.ts` | An MCP stdio server. It starts the daemon when it is not running. |
+| `server/cli.ts` | The `dia-bridge` CLI. Each tool is a subcommand. |
 | `tweak/AgentHost/` | A local [DiaTweaks](https://github.com/JaceThings/DiaTweaks) tweak that runs inside Dia. It runs sidebar menu items (group icon, nested group, Separate Tabs, color, Move to) from code without showing a menu. It listens on `~/Library/Application Support/dia-bridge/host.sock`. |
 | `tools/` | Swift helpers from the research: background clicks, Accessibility presses, window order checks. |
 
@@ -27,12 +29,63 @@ Status: early. The parts below are proven one at a time. The MCP server and the 
 - Dia's sidebar ignores background left clicks. It accepts a background right-click on a group header.
 - `chrome.tabGroups` is flat. It cannot nest groups or set an icon ("Unexpected property: 'icon'").
 
+## Set up
+
+Needs [Bun](https://bun.sh).
+
+```sh
+bun install
+```
+
+Load `extension/` in Dia (Extensions, Developer mode, Load unpacked). Or install the tweak below: AgentHost then loads the extension in every Dia profile.
+
+Add the MCP server to your agent:
+
+```sh
+claude mcp add dia-bridge -- bun /path/to/dia-bridge/server/mcp.ts
+codex mcp add dia-bridge -- bun /path/to/dia-bridge/server/mcp.ts
+gemini mcp add dia-bridge bun /path/to/dia-bridge/server/mcp.ts
+```
+
+The agent's name comes from the MCP client. Set `DIA_BRIDGE_AGENT` to change it. Each agent gets its own group, for example "Claude · working".
+
+Or use the CLI:
+
+```sh
+bun server/cli.ts tools
+bun server/cli.ts tab_open --url https://example.com
+bun server/cli.ts snapshot --tabId 123
+bun server/cli.ts click --tabId 123 --ref e5
+```
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `status` | Shows if the extension and AgentHost are connected, and if you stopped agents. |
+| `tabs_list`, `groups_list` | List tabs and groups. |
+| `tab_open` | Opens a background tab in the agent's group. |
+| `work_on_tab`, `finish` | Mark one of your tabs as in use, then put it back where it was. In your group, the agent makes a nested group. It never edits your group. |
+| `navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `read_text`, `evaluate`, `wait_for`, `screenshot` | Read and use a page by element refs (`e5`), in a background tab. |
+| `handoff`, `handoff_wait` | Ask you to do a step only you can do (CAPTCHA, 2FA). |
+| `sidebar`, `sidebar_menu`, `group_icon` | Sidebar control through AgentHost. |
+
+## Stop button
+
+Dia shows a debug bar while an agent works. Click **OK** on it to stop all agents. Agents stay stopped until you run `bun server/cli.ts resume`.
+
+## Test
+
+```sh
+bun test
+```
+
 ## Install the tweak
 
 DiaTweaks must be installed first, from source at a commit you reviewed.
 
 ```sh
-scripts/install-tweak   # copies the tweak and builds it; then relaunch Dia
+scripts/install-tweak   # copies the tweak and the extension, builds the tweak; then relaunch Dia
 ```
 
 The script copies the tweak. It does not link it. A link into `~/Documents` makes Dia wait at launch on a hidden macOS privacy prompt.

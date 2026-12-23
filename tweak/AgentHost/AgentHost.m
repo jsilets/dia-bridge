@@ -19,7 +19,7 @@
 
 extern DPPatch DPAgentHost;
 
-static NSString *const DPHostVersion = @"0.1";
+static NSString *const DPHostVersion = @"0.2";
 
 #pragma mark - Sidebar lookup
 
@@ -127,50 +127,167 @@ static NSMenuItem *DPFindItem(NSMenu *menu, NSArray<NSString *> *titles) {
 
 #pragma mark - Focus: the user's text cursor goes back where it was
 
-static void DPKeepFocus(void (^work)(void)) {
-    NSWindow *key = NSApp.keyWindow;
-    NSResponder *responder = key.firstResponder;
-    work();
-    if (!key || !responder) return;
-    for (NSNumber *delay in @[ @0.15, @0.5, @1.2 ]) {
+typedef struct { __unsafe_unretained NSWindow *window; __unsafe_unretained NSResponder *responder; } DPFocus;
+
+static NSWindow *DPSidebarWindow(NSString *tabTitle) {
+    NSView *row = tabTitle ? DPTabRow(tabTitle) : nil;
+    return row.window ?: NSApp.keyWindow;
+}
+
+static void DPRestoreFocus(NSWindow *window, NSResponder *responder) {
+    if (!window || !responder) return;
+    for (NSNumber *delay in @[ @0.0, @0.2, @0.6, @1.2 ]) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (NSApp.keyWindow == key && key.firstResponder != responder) [key makeFirstResponder:responder];
+            if (window.firstResponder != responder) [window makeFirstResponder:responder];
         });
     }
 }
 
+static void DPRunItem(NSMenuItem *item) { [item.menu performActionForItemAtIndex:[item.menu indexOfItem:item]]; }
+
+// Calls `check` on the main queue every 40 ms until it returns YES or the time runs out.
+static void DPPoll(double seconds, BOOL (^check)(void), void (^done)(BOOL ok)) {
+    if (check()) { done(YES); return; }
+    if (seconds <= 0) { done(NO); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ DPPoll(seconds - 0.04, check, done); });
+}
+
+#pragma mark - Accessibility inside Dia (no system AX calls, so no window comes forward)
+
+static NSString *DPAXLabel(id el) {
+    NSString *label = nil;
+    if ([el respondsToSelector:@selector(accessibilityLabel)]) label = [el accessibilityLabel];
+    if (!label.length && [el respondsToSelector:@selector(accessibilityTitle)]) label = [el accessibilityTitle];
+    return label ?: @"";
+}
+
+static NSString *DPAXRole(id el) { return [el respondsToSelector:@selector(accessibilityRole)] ? ([el accessibilityRole] ?: @"") : @""; }
+
+static void DPAXWalk(id el, int depth, BOOL (^visit)(id el)) {
+    if (!el || depth > 30) return;
+    if (visit(el)) return;
+    NSArray *kids = [el respondsToSelector:@selector(accessibilityChildren)] ? [el accessibilityChildren] : nil;
+    for (id kid in kids) DPAXWalk(kid, depth + 1, visit);
+}
+
+static id DPAXFind(id root, BOOL (^match)(id el)) {
+    __block id found = nil;
+    DPAXWalk(root, 0, ^BOOL(id el) { if (found) return YES; if (match(el)) { found = el; return YES; } return NO; });
+    return found;
+}
+
+static NSWindow *DPVisiblePopover(void) {
+    for (NSWindow *w in NSApp.windows)
+        if (w.isVisible && [NSStringFromClass(w.class) containsString:@"Popover"]) return w;
+    return nil;
+}
+
 #pragma mark - Commands
 
-static id DPHandle(NSDictionary *req, NSString **error) {
-    NSString *cmd = req[@"cmd"];
-    if ([cmd isEqualToString:@"ping"]) return @{ @"version": DPHostVersion, @"pid": @(getpid()) };
+typedef void (^DPReplyBlock)(id res, NSString *err);
+
+static NSMenuItem *DPItemFor(NSString *kind, NSString *tab, NSString *titles, NSString **error) {
+    NSMenu *menu = DPMenuFor(kind, tab, error);
+    if (!menu) return nil;
+    NSMenuItem *item = DPFindItem(menu, [titles componentsSeparatedByString:@"|"]);
+    if (!item) *error = [NSString stringWithFormat:@"no enabled menu item \"%@\"", titles];
+    return item;
+}
+
+// A nested agent group around one tab: Dia's own "New Group with Tab", then the rename box is closed at once.
+static void DPNest(NSString *tab, DPReplyBlock reply) {
+    NSString *error = nil;
+    NSMenuItem *item = DPItemFor(@"tab", tab, @"New Group with Tab", &error);
+    if (!item) return reply(nil, error);
+    NSWindow *window = DPSidebarWindow(tab);
+    NSResponder *before = window.firstResponder;
+    DPRunItem(item);
+    DPPoll(1.5, ^BOOL {
+        NSResponder *r = window.firstResponder;
+        return r != before && [r isKindOfClass:NSTextView.class] && ((NSTextView *)r).isFieldEditor;
+    }, ^(BOOL renaming) {
+        if (renaming) [(NSTextView *)window.firstResponder insertNewline:nil];
+        DPRestoreFocus(window, before);
+        reply(@{ @"nested": @YES, @"closedRename": @(renaming) }, nil);
+    });
+}
+
+// Sets or clears the icon of the group that holds `tab`. The picker opens hidden, gets one press, and closes.
+static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply) {
+    NSString *error = nil;
+    NSMenuItem *item = DPItemFor(@"group", tab, @"Add Icon…|Change Icon…", &error);
+    if (!item) return reply(nil, error);
+    NSWindow *window = DPSidebarWindow(tab);
+    NSResponder *before = window.firstResponder;
+    DPRunItem(item);
+    __block NSWindow *picker = nil;
+    DPPoll(1.5, ^BOOL { picker = DPVisiblePopover(); if (picker) picker.alphaValue = 0; return picker != nil; }, ^(BOOL opened) {
+        if (!opened) { DPRestoreFocus(window, before); return reply(nil, @"the icon picker did not open"); }
+        void (^close)(NSString *, NSString *) = ^(NSString *result, NSString *err) {
+            id pop = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityPopoverRole]; });
+            if (!(pop && [pop respondsToSelector:@selector(accessibilityPerformCancel)] && [pop accessibilityPerformCancel])) [picker orderOut:nil];
+            DPRestoreFocus(window, before);
+            reply(result ? @{ @"icon": result } : nil, err);
+        };
+        BOOL (^isButton)(id, NSString *) = ^BOOL(id el, NSString *label) {
+            return [DPAXRole(el) isEqualToString:NSAccessibilityButtonRole] && [DPAXLabel(el) isEqualToString:label];
+        };
+        if (clear) {
+            id trash = DPAXFind(picker, ^BOOL(id el) { return isButton(el, @""); });
+            if (!trash) return close(nil, @"no clear button: the group has no icon");
+            [trash accessibilityPerformPress];
+            return dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(@"cleared", nil); });
+        }
+        id tabRadio = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityRadioButtonRole] && [DPAXLabel(el) isEqualToString:@"Icon"]; });
+        if (tabRadio) [tabRadio accessibilityPerformPress];
+        __block id button = nil;
+        DPPoll(1.0, ^BOOL { button = DPAXFind(picker, ^BOOL(id el) { return isButton(el, icon); }); return button != nil; }, ^(BOOL found) {
+            if (!found) return close(nil, [NSString stringWithFormat:@"no icon named %@", icon]);
+            [button accessibilityPerformPress];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(icon, nil); });
+        });
+    });
+}
+
+static void DPHandle(NSDictionary *req, DPReplyBlock reply) {
+    NSString *cmd = req[@"cmd"], *tab = [req[@"tab"] isKindOfClass:NSString.class] ? req[@"tab"] : nil;
+    if ([cmd isEqualToString:@"ping"]) return reply(@{ @"version": DPHostVersion, @"pid": @(getpid()) }, nil);
     if ([cmd isEqualToString:@"rows"]) {
         NSMutableArray *out = [NSMutableArray array];
         for (NSView *row in DPAllTabRows()) {
             NSString *title = DPRowTitle(row);
             if (title) [out addObject:@{ @"title": title, @"depth": @(DPGroupDepth(row)) }];
         }
-        return out;
+        return reply(out, nil);
     }
     if ([cmd isEqualToString:@"focus"]) {
-        NSResponder *r = NSApp.keyWindow.firstResponder;
-        return @{ @"active": @(NSApp.isActive), @"keyWindow": NSApp.keyWindow.title ?: @"", @"firstResponder": r ? NSStringFromClass(r.class) : @"" };
+        NSWindow *w = DPSidebarWindow(tab);
+        NSResponder *r = w.firstResponder;
+        return reply(@{ @"active": @(NSApp.isActive), @"window": w.title ?: @"", @"firstResponder": r ? NSStringFromClass(r.class) : @"" }, nil);
     }
+    if (!tab) return reply(nil, @"tab is required");
+    if ([cmd isEqualToString:@"nest"]) return DPNest(tab, reply);
+    if ([cmd isEqualToString:@"icon"]) return DPIcon(tab, [req[@"icon"] isKindOfClass:NSString.class] ? req[@"icon"] : @"circlesInHexagon", [req[@"clear"] boolValue], reply);
     if ([cmd isEqualToString:@"items"] || [cmd isEqualToString:@"run"]) {
-        NSString *kind = req[@"kind"] ?: @"tab", *tab = req[@"tab"];
-        if (![tab isKindOfClass:NSString.class]) { *error = @"tab is required"; return nil; }
-        NSMenu *menu = DPMenuFor(kind, tab, error);
-        if (!menu) return nil;
-        if ([cmd isEqualToString:@"items"]) { NSMutableArray *out = [NSMutableArray array]; DPListItems(menu, @"", out); return out; }
-        NSArray *titles = [req[@"item"] componentsSeparatedByString:@"|"];
-        NSMenuItem *item = titles.count ? DPFindItem(menu, titles) : nil;
-        if (!item) { *error = [NSString stringWithFormat:@"no enabled menu item \"%@\"", req[@"item"]]; return nil; }
+        NSString *error = nil;
+        NSString *kind = req[@"kind"] ?: @"tab";
+        if ([cmd isEqualToString:@"items"]) {
+            NSMenu *menu = DPMenuFor(kind, tab, &error);
+            if (!menu) return reply(nil, error);
+            NSMutableArray *out = [NSMutableArray array];
+            DPListItems(menu, @"", out);
+            return reply(out, nil);
+        }
+        NSMenuItem *item = DPItemFor(kind, tab, req[@"item"] ?: @"", &error);
+        if (!item) return reply(nil, error);
+        NSWindow *window = DPSidebarWindow(tab);
+        NSResponder *before = window.firstResponder;
         NSString *ran = item.title;
-        DPKeepFocus(^{ [item.menu performActionForItemAtIndex:[item.menu indexOfItem:item]]; });
-        return @{ @"ran": ran };
+        DPRunItem(item);
+        DPRestoreFocus(window, before);
+        return reply(@{ @"ran": ran }, nil);
     }
-    *error = [NSString stringWithFormat:@"unknown cmd %@", cmd];
-    return nil;
+    reply(nil, [NSString stringWithFormat:@"unknown cmd %@", cmd]);
 }
 
 #pragma mark - Socket
@@ -207,7 +324,14 @@ static void DPServe(int fd) {
                 id rid = [req isKindOfClass:NSDictionary.class] ? (req[@"id"] ?: NSNull.null) : NSNull.null;
                 __block id res = nil; __block NSString *err = nil;
                 if (![req isKindOfClass:NSDictionary.class]) err = @"bad json";
-                else dispatch_sync(dispatch_get_main_queue(), ^{ @try { res = DPHandle(req, &err); } @catch (NSException *e) { err = e.reason ?: e.name; } });
+                else {
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        @try { DPHandle(req, ^(id r, NSString *e) { res = r; err = e; dispatch_semaphore_signal(sem); }); }
+                        @catch (NSException *e) { err = e.reason ?: e.name; dispatch_semaphore_signal(sem); }
+                    });
+                    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)))) err = @"AgentHost timed out";
+                }
                 DPReply(fd, err ? @{ @"id": rid, @"ok": @NO, @"err": err } : @{ @"id": rid, @"ok": @YES, @"res": res ?: NSNull.null });
             }
         }
@@ -240,8 +364,16 @@ static void DPStartHost(void) {
     os_log(OS_LOG_DEFAULT, "AgentHost: listening on %{public}@", path);
 }
 
+// scripts/install-tweak copies the dia-bridge extension here; Dia then loads it in every profile.
+static NSString *DPExtensionFolder(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-bridge/extension"];
+}
+
 static void DPInstallAgentHost(void) {
-    if (!DPAgentHost.on) return;
+    NSString *extension = DPExtensionFolder();
+    BOOL hasExtension = [NSFileManager.defaultManager fileExistsAtPath:[extension stringByAppendingPathComponent:@"manifest.json"]];
+    if (!DPAgentHost.on) { if (hasExtension) DPDropExtension(extension); return; }
+    if (hasExtension) DPLoadExtension(extension);
     DPOnLaunch(^{ DPStartHost(); });
 }
 

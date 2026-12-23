@@ -1,10 +1,16 @@
 #!/bin/sh
-# Copies tweak/AgentHost into DiaTweaks' local folder and builds it. Relaunch Dia afterwards.
-# A copy, not a symlink: a link into ~/Documents makes Dia wait at launch on a hidden
-# macOS privacy prompt for the Documents folder.
+# Installs the parts that live inside Dia:
+#  - tweak/AgentHost -> DiaTweaks' local folder, then builds it
+#  - extension/      -> ~/Library/Application Support/dia-bridge/extension (AgentHost loads it in every profile)
+# Relaunch Dia afterwards. These are copies, not symlinks: a link into ~/Documents makes Dia wait
+# at launch on a hidden macOS privacy prompt for the Documents folder.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
-dest="$HOME/Library/Application Support/DiaPatches/local/AgentHost"
-mkdir -p "$dest"
-cp "$here/tweak/AgentHost/"*.m "$dest/"
-PATH=/usr/bin:$PATH "$HOME/Library/Application Support/DiaPatches/bin/diatweaks" local build AgentHost
+support="$HOME/Library/Application Support"
+tweak="$support/DiaPatches/local/AgentHost"
+ext="$support/dia-bridge/extension"
+mkdir -p "$tweak" "$ext"
+cp "$here/tweak/AgentHost/"*.m "$tweak/"
+cp "$here/extension/"* "$ext/"
+PATH=/usr/bin:$PATH "$support/DiaPatches/bin/diatweaks" local build AgentHost
+echo "Relaunch Dia to load the tweak and the extension."

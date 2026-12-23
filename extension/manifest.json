@@ -1,3 +1,9 @@
-{"manifest_version":3,"name":"Dia agent test (temporary)","version":"0.6",
-"permissions":["debugger","tabs","tabGroups","alarms"],"host_permissions":["http://127.0.0.1:8765/*","ws://127.0.0.1:8765/*"],
-"background":{"service_worker":"sw.js"}}
+{
+  "manifest_version": 3,
+  "name": "dia-bridge",
+  "version": "1.0.0",
+  "description": "Lets local agents control Dia tabs and groups through the dia-bridge daemon on this Mac.",
+  "permissions": ["debugger", "tabs", "tabGroups", "alarms"],
+  "host_permissions": ["ws://127.0.0.1:8765/*"],
+  "background": { "service_worker": "sw.js" }
+}
