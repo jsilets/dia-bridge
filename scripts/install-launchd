@@ -1,0 +1,24 @@
+#!/bin/sh
+# Keeps the dia-bridge daemon running at login, so the extension can always connect.
+# Undo: launchctl bootout gui/$(id -u)/co.dia-bridge.daemon && rm ~/Library/LaunchAgents/co.dia-bridge.daemon.plist
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+bun=$(command -v bun)
+plist="$HOME/Library/LaunchAgents/co.dia-bridge.daemon.plist"
+log="$HOME/Library/Application Support/dia-bridge/daemon.log"
+mkdir -p "$(dirname "$log")"
+cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>co.dia-bridge.daemon</string>
+  <key>ProgramArguments</key><array><string>$bun</string><string>$here/server/daemon.ts</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict></plist>
+PLIST
+launchctl bootout "gui/$(id -u)/co.dia-bridge.daemon" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$plist"
+echo "dia-bridge daemon runs at login. Log: $log"

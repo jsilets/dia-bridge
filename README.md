@@ -70,6 +70,8 @@ bun server/cli.ts click --tabId 123 --ref e5
 | `handoff`, `handoff_wait` | Ask you to do a step only you can do (CAPTCHA, 2FA). |
 | `sidebar`, `sidebar_menu`, `group_icon` | Sidebar control through AgentHost. |
 
+The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. If the repo sits under `~/Documents`, macOS can ask once for Documents access for `bun`.
+
 ## Stop button
 
 Dia shows a debug bar while an agent works. Click **OK** on it to stop all agents. Agents stay stopped until you run `bun server/cli.ts resume`.
