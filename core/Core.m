@@ -4,7 +4,7 @@
 #import <objc/runtime.h>
 #include <os/log.h>
 
-static NSString *const DPCoreVersionString = @"0.4.5";
+static NSString *const DPCoreVersionString = @"0.4.6";
 
 typedef void (^DPReplyBlock)(id res, NSString *err);
 
@@ -201,10 +201,19 @@ static void DPRestoreFocus(NSWindow *window, NSResponder *responder) {
     }
 }
 
+// A caught menu never opened, so tell its owner it closed, as AppKit would after a real menu.
+static void DPEndTracking(NSMenu *menu) {
+    for (NSMenu *m = menu; m; m = m.supermenu) {
+        if ([m.delegate respondsToSelector:@selector(menuDidClose:)]) [m.delegate menuDidClose:m];
+        [NSNotificationCenter.defaultCenter postNotificationName:NSMenuDidEndTrackingNotification object:m];
+    }
+}
+
 static void DPRunItem(NSMenuItem *item) {
     NSMenu *menu = item.menu;
     if (!menu) { os_log(OS_LOG_DEFAULT, "dia-bridge core: menu item has no menu"); return; }
     [menu performActionForItemAtIndex:[menu indexOfItem:item]];
+    DPEndTracking(menu);
 }
 
 // Calls `check` on the main queue every 40 ms until it returns YES or the time runs out.
@@ -371,6 +380,45 @@ __attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPRe
         for (NSView *v = row; v && out.count < 25; v = v.superview)
             [out addObject:[NSString stringWithFormat:@"%@ %@", NSStringFromClass(v.class), NSStringFromRect(v.frame)]];
         return reply(out, nil);
+    }
+    // Diagnostic: methods and ivars of a class (and its superclasses up to NSView) whose name has `match`.
+    if ([cmd isEqualToString:@"introspect"]) {
+        NSString *cls = req[@"class"], *match = [req[@"match"] lowercaseString] ?: @"";
+        NSMutableArray *out = [NSMutableArray array];
+        for (Class c = objc_getClass(cls.UTF8String); c && c != NSView.class && c != NSObject.class; c = class_getSuperclass(c)) {
+            unsigned n = 0;
+            Method *ms = class_copyMethodList(c, &n);
+            for (unsigned i = 0; i < n; i++) { NSString *m = NSStringFromSelector(method_getName(ms[i])); if (!match.length || [m.lowercaseString containsString:match]) [out addObject:[NSString stringWithFormat:@"%s -%@", class_getName(c), m]]; }
+            free(ms);
+            Ivar *vs = class_copyIvarList(c, &n);
+            for (unsigned i = 0; i < n; i++) { NSString *v = @(ivar_getName(vs[i]) ?: ""); if (!match.length || [v.lowercaseString containsString:match]) [out addObject:[NSString stringWithFormat:@"%s ivar %@ %s", class_getName(c), v, ivar_getTypeEncoding(vs[i]) ?: ""]]; }
+            free(vs);
+        }
+        return reply(out, nil);
+    }
+    // Diagnostic: Accessibility custom actions of the first group cell on screen and of one tab row.
+    if ([cmd isEqualToString:@"axactions"]) {
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        NSView *cell = nil;
+        for (NSView *g in DPFindViews(DPDiaTabGroupCell)) if (g.window.isVisible && !g.isHiddenOrHasHiddenAncestor) { cell = g; break; }
+        NSView *row = DPAllTabRows().firstObject;
+        for (NSView *v in @[ cell ?: NSNull.null, row ?: NSNull.null ]) {
+            if ((id)v == NSNull.null) continue;
+            NSMutableArray *names = [NSMutableArray array];
+            for (NSAccessibilityCustomAction *a in v.accessibilityCustomActions) [names addObject:a.name ?: @"?"];
+            NSMutableArray *std = [NSMutableArray array];
+            if ([v respondsToSelector:@selector(accessibilityActionNames)]) [std addObjectsFromArray:[(id)v accessibilityActionNames] ?: @[]];
+            out[NSStringFromClass(v.class)] = @{ @"custom": names, @"actions": std, @"role": v.accessibilityRole ?: @"" };
+        }
+        return reply(out, nil);
+    }
+    // Closes any open popover, such as an icon picker, without choosing anything.
+    if ([cmd isEqualToString:@"closepopover"]) {
+        NSWindow *picker = DPVisiblePopover();
+        if (!picker) return reply(@{ @"closed": @NO }, nil);
+        id pop = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityPopoverRole]; });
+        if (!(pop && [pop respondsToSelector:@selector(accessibilityPerformCancel)] && [pop accessibilityPerformCancel])) [picker orderOut:nil];
+        return reply(@{ @"closed": @YES }, nil);
     }
     // Diagnostic: Dia's windows, class and size only.
     if ([cmd isEqualToString:@"windows"]) {
