@@ -217,6 +217,56 @@ The lab extension must point at port 8766 in both `sw.js` and `manifest.json`. D
 
 An unencodable reply (an `NSUUID`, an `ArcSessionID`) once crashed Dia, because `NSJSONSerialization` throws and Dia aborts on an uncaught exception. The core now converts every reply to plain JSON. The host checks the reply too, from host 0.5.
 
+### The second lab (lab2) and the hidden-space results, 2026-12-24
+
+`~/DiaLab2/Dia.app` is a second lab, separate from `~/DiaLab`. Its bundle id is `company.thebrowser.dia.lab2`, its home is `~/DiaLab2/home`, and its daemon listens on port 8767. The scripts are in `tools/lab2/`.
+
+How lab2 starts with nothing on screen:
+
+- `tools/labguard.m` is a small dylib that `DYLD_INSERT_LIBRARIES` loads first. It keeps every window at alpha 0, blocks activation, and forces the accessory policy. It acts only for a bundle id that starts with `company.thebrowser.dia.lab`.
+- `tools/lab2/launch.sh` starts the app with `open -g`. A plain exec from a shell made the test app the front app, even with the guard.
+- `tools/labwatch.swift` prints the front app and every visible lab2 window. Each lab2 launch and test printed `seen=0`, and the front app never became lab2.
+- DiaTweaks runs only for the bundle id `company.thebrowser.dia` unless `DIAPATCH_FORCE_INIT=1` is set.
+- DiaTweaks keeps its crash state (`safe-mode.plist`) next to `DiaPatches.dylib`. That folder is shared with the real Dia. So lab2 loads its own copy, `~/DiaLab2/DiaPatches/DiaPatches.dylib`, through `install_name_tool -change`.
+- After a crash, the next launch waits on a hidden Sentry alert. Set `crashedLastLaunch` to false in `home/Library/Caches/SentryCrash/Dia/Data/CrashState.json` before you relaunch.
+- With `--use-mock-keychain`, Dia cannot read its encrypted tab store after a relaunch, so every tab is lost. `tools/lab2/setup-tabs` makes the test tabs again: 4 tabs in the shown space, then the scripting `move` puts 3 in the other space, where they sleep.
+- The core accepts the `.lab2` bundle id (`DPIsLab()`).
+
+Native entry points found (Dia 1.63, unslid addresses):
+
+- The live `ADKClient` struct (2192 bytes of closures) sits in the shared `Dependencies.CachedValues` cache (`ApplicationController.integrator` + 16). Dia strips the Dependencies symbols, so the core reads the cache directly (`DPLabCachedDependency`).
+- `ADKClient._ensureWebContentsCreated` is at offset 176. Its type is `(WebContentFrameIdentifier, WindowID, BrowserContextID, TabSessionID?, WebContentConfiguration) -> AnyPublisher<WebContentCreationResult, Never>`. The live closure is `0x108270590` with an `ADKClientLive` context. Registers: x0,x1 frame id String; x2,x3 window id String; x4 pointer to a 40-byte `BrowserContextID`; x5 session id and w6 its nil tag; x7 pointer to a 36-byte `WebContentConfiguration`; x20 the context.
+- The publisher is `Deferred<Future>`, so nothing happens until a subscriber comes. The core subscribes with Combine's own `sink` (`DPSinkCreationResult`).
+- `allBrowserContextIDs` gives the 40-byte context ids. A named profile holds its folder name and id; Default holds zeros.
+- `getWebContents(frame)` gives the `ArcWebContents`. Its `navigationController` answers `load:initiatorOrigin:`.
+- `TabQueryUtilities._tab` (offset 144) reads a `TabModel`. `Identifier<TabModel>` wraps a String, not a UUID: a UUID passed as two words crashed lab2 in `String.hash`.
+- Each `WindowBrowserContextController` (one for each space context of a window, also for a hidden space) holds `tabQueryUtilities`, `tabStoreUtilities` (with `_createTab(TabModel, InsertionLocation)`), `contentPaneControllers` and `contentTabBindingControllers`. A hidden space has no content pane controllers.
+
+Goal 2, a new tab with a real Recents row in a hidden space: works.
+
+- The lab command `createtab` calls `TabStoreUtilities._createTab` (offset 16) on the hidden space's `WindowBrowserContextController`. It gives a `TabModel` with new String ids, and an `InsertionLocation` of `.container(.window(spaceID, windowID))` at `.fromStart(index)`. Both go by pointer (x0, x1), with the closure context in x20.
+- Dia adds the tab to the Recents of the hidden space. The space stays hidden, and `labwatch` printed `seen=0`. Dia's own `_tab` query returns the new model.
+- Dia builds row views only for the shown space. To make a PNG, the lab showed Second in the invisible lab window (alpha 0) and drew the tab strip with `cacheDisplayInRect`. The new tab is the first row. This step is verification only.
+- `URL._unconditionallyBridgeFromObjectiveC` returns the URL (object, `_URLProtocol` witness table) through an indirect result in x8. A plain C call let it write through a random x8, and lab2 crashed later in unrelated code. Use `DPSwiftURL`.
+
+Goal 1, load a sleeping tab of a hidden space in place: works.
+
+- `WindowTabUtilities._createTab(TabCreationOptions)` (offset 80) with `selectionOptions = .loadInBackground` and a `location` in the hidden space makes a new tab. Dia makes a content pane controller for it in the hidden space's controller and loads the page. The space stays hidden. The pane's `tabSessionID` is the loaded Chromium tab.
+- The lab gets `WindowTabUtilities` through the controller's `_windowTabUtilities` (`DynamicDependency`): its `accessor` takes the controller's `dynamicDependencyProvider` as a class-bound existential. The core reads the protocol descriptor from the existential metadata and gets the witness table with `swift_conformsToProtocol`.
+- `tools/lab2/wake-hidden TAB_ID` then puts that page in the sleeping tab. `TabStoreUtilities._moveContent` (offset 128) moves the loaded pane into the sleeping tab. In the same main-queue turn, `WindowTabUtilities._closeTabs` (offset 160, `.close`) closes the emptied carrier tab. Then `WindowTabUtilities._closeContentPanes` (offset 208, `.preserve`, `.programmatic`) closes the old sleeping pane.
+- Result: the tab keeps its id and its place, and has one pane with the live session and the page title. The hidden controller holds the content pane controller. When the space shows, Dia uses that page and does not make a new one. `labwatch` printed `seen=0` for each step.
+- `.loadInBackground` makes the carrier tab the selected tab of the hidden space. In the first version, Dia removed the empty carrier tab at the store level, and the space then showed it as an extra "Untitled" row. The carrier tab is still in the store right after the move. So `_closeTabs` can close it through the window, and Dia then updates the selection. `tools/lab2/showcheck` renders the space after it shows: no extra row.
+
+Persistence after a lab relaunch: the tabs survive in Dia's tab store.
+
+- The mock keychain does not block it. Dia opens the same `tabs.db` at each launch and writes to it.
+- Each lab2 launch makes a new window id and does not restore the old window. Every tab is in a `.window(spaceID, windowID)` container, so the old tabs stay in the store under the old window id. This is true for Dia's own tabs too.
+- After a clean quit and a relaunch, `storewindows` lists the 5 tab ids of the old window. `tabpanes` reads the woken tab with its pane and title, and the `createtab` tab with its pane.
+- `moveitems` (`TabStoreUtilities._moveItems`, offset 96) moves those tabs into the space of the new window. The render shows them with no extra row.
+- The live page of a woken tab does not survive a relaunch. The tab keeps its stored title and sleeps, as Dia's own tabs do.
+
+The tab-store lab commands refuse any Dia version but 1.63 (`DPIsDia163`).
+
 ## Install the tweak
 
 DiaTweaks must be installed first, from source at a commit you reviewed.

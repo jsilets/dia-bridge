@@ -1,0 +1,40 @@
+#!/usr/bin/python3
+# wake-hidden TAB_ID: loads a sleeping Recents tab of a hidden space in place, in the lab2 Dia, with Dia's own calls.
+# 1. bgtab: WindowTabUtilities._createTab with .loadInBackground and the tab's URL, in the same space.
+#    Dia makes a content pane controller for the new pane and loads the page, with the space hidden.
+# 2. movecontent: TabStoreUtilities._moveContent puts that loaded pane into the sleeping tab. In the same main-queue
+#    turn, WindowTabUtilities._closeTabs closes the emptied carrier tab, so Dia updates the space's selection.
+# 3. closepanes: WindowTabUtilities._closeContentPanes closes the old sleeping pane (.preserve keeps the tab).
+# The tab keeps its id and its row. Prints each step.
+import json, subprocess, sys, time
+H = '/Users/josh/DiaLab2/bin/h'
+def h(req):
+    out = subprocess.run([H, json.dumps(req)], capture_output=True, text=True).stdout
+    d = json.loads(out)
+    if not d.get('ok'): raise SystemExit(f"{req['cmd']}: {d.get('err')}")
+    return d['res']
+tab = sys.argv[1]
+space = next(s for s in h({'cmd': 'spacetabs', 'all': True}) if any(t['id'] == tab for t in s['tabs']))
+if space['shown']: raise SystemExit('the tab is in the shown space')
+idx = [t['id'] for t in space['tabs']].index(tab)
+url = next(t['url'] for t in space['tabs'] if t['id'] == tab)
+ctl = None
+for i in range(4):
+    try: before = h({'cmd': 'tabpanes', 'ctl': i, 'tab': tab}); ctl = i; break
+    except SystemExit: pass
+if ctl is None: raise SystemExit('no controller knows the tab')
+print('space', space['space'], 'ctl', ctl, 'before', json.dumps(before['panes']))
+old = [p['pane'] for p in before['panes']]
+bg = h({'cmd': 'bgtab', 'ctl': ctl, 'space': space['space'], 'url': url, 'index': idx + 1})
+print('bgtab', json.dumps(bg))
+time.sleep(3)
+mv = {'cmd': 'movecontent', 'ctl': ctl, 'pane': bg['pane'], 'tab': tab, 'index': 0}
+if '--keep-carrier' not in sys.argv: mv['closeTab'] = bg['tab']  # close the emptied carrier tab through WindowTabUtilities, in the same turn
+print('movecontent', json.dumps(h(mv)))
+time.sleep(1)
+print('closepanes', json.dumps(h({'cmd': 'closepanes', 'ctl': ctl, 'panes': old, 'behavior': 0, 'source': 4})))
+time.sleep(2)
+print('after', json.dumps(h({'cmd': 'tabpanes', 'ctl': ctl, 'tab': tab})['panes']))
+d = h({'cmd': 'strfields', 'root': 'windowcontroller', 'path': ['viewModel', 'delegate', '!windowBrowserContextControllers', '{%d' % ctl], 'dicts': ['contentPaneControllers', 'tabPresentationControllers']})
+print('controller', json.dumps(d))
+for s in h({'cmd': 'spacetabs', 'all': True}): print(s['space'], 'shown' if s['shown'] else 'hidden', [(t['id'][:8], t['url']) for t in s['tabs']])

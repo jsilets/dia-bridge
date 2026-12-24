@@ -9,6 +9,10 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <os/log.h>
+// A lab copy of Dia: bundle id company.thebrowser.dia.lab or .lab2 (a second, separate lab).
+static BOOL DPIsLab(void) { NSString *b = NSBundle.mainBundle.bundleIdentifier; return [b hasSuffix:@".lab"] || [b hasSuffix:@".lab2"]; }
+// The tab-store commands use Dia 1.63 layouts (closure offsets, struct sizes, enum tags). They refuse other versions.
+static BOOL DPIsDia163(void) { NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]; return [v isEqualToString:@"1.63"] || [v hasPrefix:@"1.63."]; }
 
 static NSString *const DPCoreVersionString = @"0.8.0";
 
@@ -230,7 +234,7 @@ __attribute__((visibility("default"))) NSString *DPCoreInit(const DPHostAPI *api
     DPInstallWindowHooks();
     DPInstallExecGate();
     // The lab Dia stays hidden from the moment the core loads, before any command arrives.
-    if ([NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) {
+    if (DPIsLab()) {
         DPLabQuiet = YES;
         for (NSWindow *w in NSApp.windows) if (DPIsKind(w, DPDiaWindow)) DPHide(w);
     }
@@ -1243,6 +1247,18 @@ static NSDictionary *DPSwiftStructFields(const void *meta) {
 static const void *DPFieldTypeMeta(const void *meta, NSString *field);
 typedef struct { uint64_t a, b; } DPSwiftStr;
 // A +1 Swift String made from an NSString, with Foundation's own bridge.
+// Foundation.URL from an NSURL. The bridge returns the URL (two words) through an indirect result
+// pointer in x8, so a plain C call that expects x0/x1 lets it write through a random x8.
+typedef struct { void *obj, *wt; } DPURLValue;
+static BOOL DPSwiftURL(NSURL *u, DPURLValue *out) {
+    typedef void (*Bridge)(__attribute__((swift_indirect_result)) void *, void *) __attribute__((swiftcall));
+    Bridge b = (Bridge)dlsym(RTLD_DEFAULT, "$s10Foundation3URLV36_unconditionallyBridgeFromObjectiveCyACSo5NSURLCSgFZ");
+    if (!b || !u) return NO;
+    uint64_t buf[8] = { 0 };
+    b(buf, (__bridge void *)u);
+    out->obj = (void *)buf[0]; out->wt = (void *)buf[1];
+    return YES;
+}
 static DPSwiftStr DPSwiftString(NSString *s) {
     static DPSwiftStr (*bridge)(void *);
     if (!bridge) bridge = dlsym(RTLD_DEFAULT, "$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ");
@@ -1789,15 +1805,18 @@ static NSString *DPTypeName(const void *meta) {
 }
 // The metadata of a stored field's type, for a struct (generic arguments, if any, follow the descriptor pointer).
 static const void *DPFieldTypeMeta(const void *meta, NSString *field) {
-    if (!meta || *(uintptr_t *)meta != 0x200) return NULL;
-    const uint8_t *desc = ((const uint8_t **)meta)[1], *fd = DPRel(desc + 16);
+    if (!meta) return NULL;
+    // A struct (kind 0x200) has its descriptor at word 1; a Swift class (kind is an isa pointer) at byte 0x40.
+    BOOL isClass = *(uintptr_t *)meta > 0x7FF;
+    if (!isClass && *(uintptr_t *)meta != 0x200) return NULL;
+    const uint8_t *desc = isClass ? *(const uint8_t **)((const uint8_t *)meta + 0x40) : ((const uint8_t **)meta)[1], *fd = desc ? DPRel(desc + 16) : NULL;
     if (!fd) return NULL;
     uint16_t recSize = *(const uint16_t *)(fd + 10); uint32_t nrec = *(const uint32_t *)(fd + 12);
     const void *(*get)(const char *, size_t, const void *, const void *const *) = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
     for (uint32_t i = 0; i < nrec; i++) {
         const uint8_t *rec = fd + 16 + i * recSize;
         const char *name = DPRel(rec + 8); const uint8_t *type = DPRel(rec + 4);
-        if (name && type && [@(name) isEqualToString:field]) return get((const char *)type, DPMangledLen(type), desc, (const void *const *)((const void **)meta + 2));
+        if (name && type && [@(name) isEqualToString:field]) return get((const char *)type, DPMangledLen(type), desc, isClass ? NULL : (const void *const *)((const void **)meta + 2));
     }
     return NULL;
 }
@@ -1831,6 +1850,130 @@ static NSDictionary *DPTypeInfo(const void *meta) {
     }
     return out;
 }
+
+// Test-lab: Dia's ApplicationController, reached through the scripting tab delegate (AppleScriptController.delegate).
+static id DPLabRoot(NSString *root, NSString *tab);
+static id DPLabAppController(void) {
+    id tab = nil;
+    for (id x in [NSApp valueForKey:@"appleScriptWindows"]) for (id q in [x valueForKey:@"appleScriptProfiles"]) for (id y in [q valueForKey:@"appleScriptTabs"]) if (!tab) tab = y;
+    if (!tab) return nil;
+    return DPLabStep(DPLabRoot(@"tabdelegate", [tab valueForKey:@"tabId"]), @"delegate");
+}
+// Test-lab: the window's WindowTabUtilities (928 bytes, malloc'ed: free it), through the DynamicDependency
+// accessor of the WindowBrowserContextController at index, with its DynamicDependencyProvider.
+static uint8_t *DPLabWindowTabUtils(NSNumber *index, NSString **err) {
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", index ?: @0]);
+        Ivar pv = ctl ? class_getInstanceVariable(object_getClass(ctl), "dynamicDependencyProvider") : NULL;
+        Ivar wv = ctl ? class_getInstanceVariable(object_getClass(ctl), "_windowTabUtilities") : NULL;
+        if (!pv || !wv) { *err = @"no controller"; return NULL; }
+        void *prov = (void *)DPLabWord((uint8_t *)(__bridge void *)ctl + ivar_getOffset(pv));
+        // The accessor takes any DynamicDependencyProviding (class-bound: object, witness table).
+        const void *ctlMeta = DPSwiftMetadata("20WindowBrowserContext06WindowbC10ControllerC");
+        const void *accMeta = DPFieldTypeMeta(DPFieldTypeMeta(ctlMeta, @"_windowTabUtilities"), @"accessor");
+        if (!prov || !accMeta || *(uintptr_t *)accMeta != 0x302) { *err = @"no accessor type"; return NULL; }
+        const uint8_t *ex = ((const uint8_t **)accMeta)[3];
+        uint32_t exFlags = *(const uint32_t *)(ex + 8);
+        uintptr_t pref = *(const uintptr_t *)(ex + 16 + ((exFlags & 0x40000000) ? 8 : 0));
+        const void *(*conforms)(const void *, const void *) = dlsym(RTLD_DEFAULT, "swift_conformsToProtocol");
+        const void *pwt = (pref & 1) ? NULL : conforms((__bridge const void *)object_getClass((__bridge id)prov), (const void *)pref);
+        if (!pwt) { *err = @"no DynamicDependencyProviding conformance"; return NULL; }
+        uint8_t *wtu = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(wv);
+        typedef void (*AccFn)(__attribute__((swift_indirect_result)) void *, void *, const void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        uint8_t *utils = calloc(1, 2048);
+        ((AccFn)DPLabWord(wtu))(utils, prov, pwt, (void *)DPLabWord(wtu + 8));
+    if (!DPLabWord(utils + 80)) { free(utils); *err = @"no WindowTabUtilities"; return NULL; }
+    return utils;
+}
+// Test-lab: a pointer to the live value of a dependency, such as "ADKClient.ADKClient", read from the
+// shared Dependencies.CachedValues cache (Dia strips the Dependencies symbols, so no getter can be called).
+// The cache keeps the value alive. Use the pointer at once, on the main queue.
+static void *DPLabCachedDependency(NSString *typeName) {
+    id cache = DPLabStep(DPLabStep(DPLabAppController(), @"integrator"), @"+16");
+    if (![NSStringFromClass([cache class]) isEqualToString:@"Dependencies.CachedValues"]) return NULL;
+    uint8_t *st = (uint8_t *)DPLabWord((uint8_t *)(__bridge void *)cache + 24);
+    const void *cv = DPSwiftMetadata("12Dependencies12CachedValuesC11CachedValueV");
+    if (!st || !cv) return NULL;
+    size_t stride = *(size_t *)((uint8_t *)((void **)cv)[-1] + 0x48);
+    int8_t scale = 0; DPLabRead(st + 32, &scale, 1);
+    uint8_t *values = (uint8_t *)DPLabWord(st + 56);
+    if (scale < 0 || scale > 20 || !values) return NULL;
+    for (long b = 0; b < (1L << scale); b++) {
+        if (!(DPLabWord(st + 64 + 8 * (b / 64)) & (1ULL << (b % 64)))) continue;
+        uint8_t *v = values + stride * b;                  // CachedValue.base: any Sendable (3-word buffer, then metadata)
+        const void *meta = (const void *)DPLabWord(v + 24);
+        if (!meta || ![DPTypeName(meta) isEqualToString:typeName]) continue;
+        return DPSwiftSize(meta) > 24 ? (void *)(DPLabWord(v) + 16) : (void *)v;
+    }
+    return NULL;
+}
+
+// Test-lab: reads a native Swift String held in two words, without calling Swift. nil if it is not one.
+static NSString *DPLabSwiftStr(uint64_t w0, uint64_t w1) {
+    uint8_t top = w1 >> 56;
+    if ((top & 0xF0) == 0xE0) {  // small ASCII/UTF-8 string, up to 15 bytes inline
+        uint8_t b[16]; memcpy(b, &w0, 8); memcpy(b + 8, &w1, 8);
+        size_t n = top & 0x0F;
+        return n <= 15 ? [[NSString alloc] initWithBytes:b length:n encoding:NSUTF8StringEncoding] : nil;
+    }
+    uint8_t disc = top >> 4;
+    if (disc & 0x4) {  // bridged: an Objective-C string object
+        id o = DPLabHeapObject((void *)(w1 & 0x0FFFFFFFFFFFFFFFULL));
+        return [o isKindOfClass:NSString.class] ? o : nil;
+    }
+    if (!(disc & 0x2)) {  // native large string: count in w0 low 48 bits, UTF-8 at object + 32
+        size_t n = w0 & 0xFFFFFFFFFFFFULL; uintptr_t p = (w1 & 0x0FFFFFFFFFFFFFFFULL) + 32;
+        if (!n || n > 4096 || (w1 & 0x0FFFFFFFFFFFFFFFULL) < 0x100000000ULL) return nil;
+        char *buf = malloc(n); BOOL ok = DPLabRead((void *)p, buf, n);
+        NSString *s = ok ? [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding] : nil;
+        free(buf); return s;
+    }
+    return nil;
+}
+// Test-lab: describes n words at p, with any Swift String found in a word pair.
+static NSArray *DPLabWordsDesc(const uint8_t *p, size_t n) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (size_t i = 0; i < n; i++) {
+        uint64_t w = DPLabWord(p + 8 * i), w1 = i + 1 < n ? DPLabWord(p + 8 * i + 8) : 0;
+        NSString *s = i + 1 < n ? DPLabSwiftStr(w, w1) : nil;
+        id o = DPLabHeapObject((void *)w);
+        [out addObject:[NSString stringWithFormat:@"+%zu 0x%llx%@%@", 8 * i, w, o ? [@" " stringByAppendingString:NSStringFromClass(object_getClass(o))] : @"", s ? [NSString stringWithFormat:@" str(+%zu..)=\"%@\"", 8 * i, s] : @""]];
+    }
+    return out;
+}
+// Test-lab: the function and context of a closure field of the live ADKClient, by field name.
+static BOOL DPLabADKField(NSString *name, void **fn, void **ctx) {
+    uint8_t *v = DPLabCachedDependency(@"ADKClient.ADKClient");
+    NSArray *f = DPSwiftStructFields(DPSwiftMetadata("9ADKClientAAV"))[name];
+    if (!v || !f) return NO;
+    size_t off = [f[0] unsignedLongValue];
+    *fn = (void *)DPLabWord(v + off); *ctx = (void *)DPLabWord(v + off + 8);
+    return *fn != NULL;
+}
+typedef void *(*DPFnStr)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+// Test-lab: subscribes to an AnyPublisher<ADKClient.WebContentCreationResult, Never> with Combine's sink,
+// and records each result. Combine is a system framework, so its symbols resolve. The cancellables are kept.
+static NSMutableArray *DPEnsureLog;
+static void *DPKeptCancellables[64]; static int DPKeptCount;
+__attribute__((swiftcall)) static void DPEnsureDone(void *out, __attribute__((swift_context)) void *ctx) {
+    if (!DPEnsureLog) DPEnsureLog = [NSMutableArray array];
+    uint8_t *o = out;
+    NSString *frame = DPLabSwiftStr(DPLabWord(o), DPLabWord(o + 8)) ?: @"?";
+    uint8_t tag = 0; DPLabRead(o + 32, &tag, 1);
+    [DPEnsureLog addObject:@{ @"frame": frame, @"wasRestored": @(o[16] != 0), @"tabSessionID": tag ? NSNull.null : @(DPLabWord(o + 24)), @"at": @([NSDate.date timeIntervalSince1970]) }];
+}
+static NSString *DPSinkCreationResult(void *pub, const void *pubMeta) {
+    const void *(*conforms)(const void *, const void *) = dlsym(RTLD_DEFAULT, "swift_conformsToProtocol");
+    const void *proto = dlsym(RTLD_DEFAULT, "$s7Combine9PublisherMp");
+    typedef void *(*SinkFn)(void *, void *, const void *, const void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+    SinkFn sink = (SinkFn)dlsym(RTLD_DEFAULT, "$s7Combine9PublisherPAAs5NeverO7FailureRtzrlE4sink12receiveValueAA14AnyCancellableCy6OutputQzc_tF");
+    const void *wt = conforms && proto ? conforms(pubMeta, proto) : NULL;
+    if (!wt || !sink) return @"no sink or conformance";
+    void *selfValue = pub;  // AnyPublisher is one box reference
+    void *c = sink((void *)DPEnsureDone, NULL, pubMeta, wt, &selfValue);
+    if (DPKeptCount < 64) DPKeptCancellables[DPKeptCount++] = c;
+    return [NSString stringWithFormat:@"subscribed %p", c];
+}
+typedef void *(*DPFnVoid)(__attribute__((swift_context)) void *) __attribute__((swiftcall));
 
 __attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPReplyBlock reply) {
     DPCoreHandleInner(req, ^(id result, NSString *error) { reply(result ? DPJSONSafe(result) : nil, error); });
@@ -2338,7 +2481,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab diagnostic: follow Swift fields by name from a root object, and list the fields of the
     // last object. A step "#3" takes element 3 of an array, or of a dictionary's values. Lab only.
     if ([cmd isEqualToString:@"walk"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"walk works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"walk works only in the lab Dia");
         DPLabLoadClasses();
         id obj = DPLabRoot(req[@"root"], req[@"tab"]);
         NSMutableArray *trail = [NSMutableArray array];
@@ -2353,7 +2496,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab diagnostic: the witness table of a weak existential delegate, on a scripting tab,
     // space ("space": name) or window object, with each entry as an offset in its image. Lab only.
     if ([cmd isEqualToString:@"witnesses"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"witnesses works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"witnesses works only in the lab Dia");
         id o = nil;
         for (id x in [NSApp valueForKey:@"appleScriptWindows"]) {
             if ([req[@"of"] isEqual:@"window"]) o = x;
@@ -2370,7 +2513,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(@{ @"class": NSStringFromClass([o class]), @"witnesses": ws }, nil);
     }
     if ([cmd isEqualToString:@"dlsym"]) {  // test-lab diagnostic: which symbols resolve
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"dlsym works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"dlsym works only in the lab Dia");
         NSMutableDictionary *out = [NSMutableDictionary dictionary];
         for (NSString *n in req[@"names"] ?: @[]) { void *p = dlsym(RTLD_DEFAULT, n.UTF8String); Dl_info info; out[n] = p ? (dladdr(p, &info) ? [NSString stringWithFormat:@"%p %s", p, strrchr(info.dli_fname, '/') + 1] : @"yes") : @"no"; }
         return reply(out, nil);
@@ -2459,7 +2602,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
                         @"hitTest": cv ? NSStringFromClass([cv hitTest:NSMakePoint(pos.x, pos.y)].class ?: NSNull.class) : @"" }, nil);
     }
     if ([cmd isEqualToString:@"tabstate"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"] && [req[@"set"] count]) return reply(nil, @"tabstate sets values only in the lab Dia; it reads anywhere");
+        if (!DPIsLab() && [req[@"set"] count]) return reply(nil, @"tabstate sets values only in the lab Dia; it reads anywhere");
         NSView *row = tab ? (DPTabRowByID(tab, NULL) ?: DPTabRow(tab)) : DPAllTabRows()[MIN((NSUInteger)[req[@"row"] intValue], DPAllTabRows().count - 1)];
         if (!row) return reply(nil, @"no row");
         if ([req[@"fields"] boolValue]) return reply(DPSwiftStructFields(DPSwiftMetadata("5TabUI19TabContentViewModelC5StateV")), nil);
@@ -2470,7 +2613,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     // Test-lab: render a view to a PNG in-process, with nothing on screen. {"what": "row"|"sidebar"|"window", "tab" or "row", "path", "scale"}
     if ([cmd isEqualToString:@"snap"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"snap works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"snap works only in the lab Dia");
         NSArray *rows = DPAllTabRows();
         NSView *row = req[@"tab"] ? DPTabRowByID(req[@"tab"], NULL) : rows.count ? rows[MIN((NSUInteger)[req[@"row"] intValue], rows.count - 1)] : nil;
         NSView *v = row;
@@ -2478,6 +2621,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         if ([req[@"what"] isEqual:@"sidebar"]) {
             for (NSView *up = row; up; up = up.superview) { [chain addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f", NSStringFromClass(up.class), up.bounds.size.width, up.bounds.size.height]]; if (up.bounds.size.width < 600 && up.bounds.size.height > 300) v = up; }
         }
+        if (req[@"upto"]) for (NSView *up = row; up; up = up.superview) if ([NSStringFromClass(up.class) isEqual:req[@"upto"]]) { v = up; break; }  // first ancestor of that class
         if ([req[@"what"] isEqual:@"window"]) v = DPLabMainWindow().contentView;
         if (!v) return reply(nil, @"no view");
         [v layoutSubtreeIfNeeded];
@@ -2502,7 +2646,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(@{ @"written": @(ok), @"path": path, @"view": NSStringFromClass(v.class), @"size": NSStringFromSize(v.bounds.size), @"windowAlpha": @(v.window.alphaValue), @"chain": chain }, nil);
     }
     if ([cmd isEqualToString:@"viewtree"]) {  // test-lab diagnostic: a row's view and layer tree
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"viewtree works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"viewtree works only in the lab Dia");
         NSView *row = DPTabRowByID(req[@"tab"], NULL);
         if (!row) return reply(nil, @"no row");
         NSMutableArray *out = [NSMutableArray array];
@@ -2512,7 +2656,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab diagnostic: layout of a type, or of a field path inside TabContentViewModel.State.
     // A step "?" unwraps an Optional (its payload type is the first generic argument).
     if ([cmd isEqualToString:@"typeinfo"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"typeinfo works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"typeinfo works only in the lab Dia");
         NSArray *path = req[@"path"] ?: @[];
         const void *m = NULL;
         if (req[@"class"] || req[@"ptr"]) {  // a Swift class (by name, or the class of the object at ptr): the first path element is one of its stored fields
@@ -2537,12 +2681,12 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(DPTypeInfo(m), nil);
     }
     if ([cmd isEqualToString:@"scanptr"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"scanptr works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"scanptr works only in the lab Dia");
         uintptr_t v = strtoull([req[@"value"] UTF8String], NULL, 16) + ([req[@"dia"] boolValue] ? DPDiaSlide() : 0);
         return reply(@{ @"value": [NSString stringWithFormat:@"0x%lx", v], @"hits": DPLabScan(v, [req[@"limit"] intValue] ?: 20) }, nil);
     }
     if ([cmd isEqualToString:@"hookrestore"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"hookrestore works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"hookrestore works only in the lab Dia");
         uintptr_t orig = 0x102578368 - 0x100000000 + 0x100000000 + DPDiaSlide();
         NSMutableArray *done = [NSMutableArray array];
         for (NSString *h in req[@"slots"] ?: @[]) {
@@ -2558,7 +2702,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     if ([cmd isEqualToString:@"restorelog"]) { NSArray *l = DPRestoreLog ?: @[]; if ([req[@"clear"] boolValue]) DPRestoreLog = nil; return reply(l, nil); }
     // Test-lab diagnostic: raw words at an address, read safely, and its class chain. Lab only.
     if ([cmd isEqualToString:@"peek"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"peek works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"peek works only in the lab Dia");
         uintptr_t a = strtoull([req[@"addr"] UTF8String], NULL, 16);
         NSMutableArray *w = [NSMutableArray array];
         for (int i = 0; i < [req[@"n"] intValue] && i < 64; i++) { uintptr_t x = DPLabWord((void *)(a + 8 * i)); id o = DPLabHeapObject((void *)x); [w addObject:[NSString stringWithFormat:@"+%d 0x%lx%@", 8 * i, x, o ? [@" " stringByAppendingString:NSStringFromClass(object_getClass(o))] : @""]]; }
@@ -2569,7 +2713,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     // Test-lab helper: hide every lab window and stop the lab Dia from activating. Refused in the user's Dia.
     if ([cmd isEqualToString:@"labquiet"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"labquiet works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"labquiet works only in the lab Dia");
         DPLabQuiet = YES;
         NSMutableArray *hid = [NSMutableArray array];
         for (NSWindow *w in NSApp.windows) if (DPIsKind(w, DPDiaWindow)) { DPHide(w); [hid addObject:@(w.windowNumber)]; }
@@ -2640,7 +2784,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab helper: set a tab's URL, show a tab or a space, or open a new tab, through Dia's
     // scripting model and menus. Refused in the user's Dia.
     if ([cmd isEqualToString:@"labdo"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"labdo works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"labdo works only in the lab Dia");
         NSString *op = req[@"op"];
         id sw = nil, p = nil, t = nil;
         for (id x in [NSApp valueForKey:@"appleScriptWindows"]) for (id q in [x valueForKey:@"appleScriptProfiles"]) for (id y in [q valueForKey:@"appleScriptTabs"]) if ([[y valueForKey:@"tabId"] isEqual:req[@"tab"]]) { sw = x; p = q; t = y; }
@@ -2687,6 +2831,568 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         }
         if ([op isEqualToString:@"quit"]) { reply(@{ @"quitting": @YES }, nil); DPAfter(0.3, ^{ [NSApp terminate:nil]; }); return; }
         return reply(nil, @"unknown op");
+    }
+    // Test-lab helper: list or run a main-menu item by its title path, such as ["Window", "Work"].
+    // Each level gets menuNeedsUpdate first, because Dia fills some submenus late. Refused in the user's Dia.
+    if ([cmd isEqualToString:@"labmenu"]) {
+        if (!DPIsLab()) return reply(nil, @"labmenu works only in the lab Dia");
+        NSMenu *menu = NSApp.mainMenu; NSMenuItem *item = nil;
+        for (NSString *title in req[@"path"] ?: @[]) {
+            if ([menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
+            [menu update];
+            item = nil;
+            for (NSMenuItem *i in menu.itemArray) if ([i.title isEqualToString:title]) { item = i; break; }
+            if (!item) return reply(nil, [NSString stringWithFormat:@"no item %@", title]);
+            menu = item.submenu;
+        }
+        if ([req[@"run"] boolValue]) {
+            if (!item || item.submenu) return reply(nil, @"path must end at a leaf item");
+            DPAgentAction = YES;
+            DPRunItem(item);
+            DPAfter(1.0, ^{ DPAgentAction = NO; reply(@{ @"ran": item.title }, nil); });
+            return;
+        }
+        if (!menu) return reply(nil, @"no submenu there");
+        if ([menu.delegate respondsToSelector:@selector(menuNeedsUpdate:)]) [menu.delegate menuNeedsUpdate:menu];
+        [menu update];
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSMenuItem *i in menu.itemArray) if (!i.isSeparatorItem)
+            [out addObject:[NSString stringWithFormat:@"%@%@ enabled=%d%@", i.title, i.submenu ? @" >" : @"", i.enabled, i.state ? @" checked" : @""]];
+        return reply(out, nil);
+    }
+    // Test-lab diagnostic: the function and context of closure fields of a cached dependency value.
+    // {"type": "ADKClient.ADKClient", "offsets": [176, ...]} -> unslid function address and context class.
+    if ([cmd isEqualToString:@"depfield"]) {
+        if (!DPIsLab()) return reply(nil, @"depfield works only in the lab Dia");
+        uint8_t *v = DPLabCachedDependency(req[@"type"] ?: @"ADKClient.ADKClient");
+        if (!v) return reply(nil, @"dependency not in the cache");
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSNumber *o in req[@"offsets"] ?: @[]) {
+            uintptr_t fn = DPLabWord(v + o.unsignedLongValue), ctx = DPLabWord(v + o.unsignedLongValue + 8);
+            id c = DPLabHeapObject((void *)ctx);
+            [out addObject:[NSString stringWithFormat:@"@%@ fn=0x%lx ctx=0x%lx %@", o, fn - DPDiaSlide(), ctx, c ? NSStringFromClass(object_getClass(c)) : @""]];
+        }
+        return reply(@{ @"value": [NSString stringWithFormat:@"%p", v], @"fields": out }, nil);
+    }
+    // Test-lab diagnostic: the parameter types (with layout) and the result type of a function-typed field.
+    // {"type": mangled struct name, "field": name}. Function metadata: kind, flags, result, then parameter types.
+    if ([cmd isEqualToString:@"fntype"]) {
+        if (!DPIsLab()) return reply(nil, @"fntype works only in the lab Dia");
+        const void *tm = DPSwiftMetadata([req[@"type"] ?: @"9ADKClientAAV" UTF8String]);
+        for (NSString *k in req[@"path"] ?: @[]) tm = DPFieldTypeMeta(tm, k);  // field types to walk first
+        const void *fm = DPFieldTypeMeta(tm, req[@"field"]);
+        if (!fm) return reply(nil, @"no such field");
+        uintptr_t kind = *(uintptr_t *)fm, flags = ((uintptr_t *)fm)[1];
+        if (kind != 0x302) return reply(@{ @"kind": @(kind), @"type": DPTypeName(fm) }, nil);
+        NSMutableArray *params = [NSMutableArray array];
+        for (uintptr_t i = 0; i < (flags & 0xffff); i++) [params addObject:DPTypeInfo(((const void **)fm)[3 + i])];
+        return reply(@{ @"type": DPTypeName(fm), @"flags": [NSString stringWithFormat:@"0x%lx", flags], @"result": DPTypeInfo(((const void **)fm)[2]), @"params": params }, nil);
+    }
+    // Test-lab: calls read-only closures of the live ADKClient. {"op": "contexts"} or
+    // {"op": "browsers"|"webcontents", "window": window id}. Results are raw words with decoded strings.
+    if ([cmd isEqualToString:@"adkcall"]) {
+        if (!DPIsLab()) return reply(nil, @"adkcall works only in the lab Dia");
+        NSString *op = req[@"op"]; void *fn = NULL, *ctx = NULL;
+        if ([op isEqualToString:@"contexts"]) {
+            if (!DPLabADKField(@"allBrowserContextIDs", &fn, &ctx)) return reply(nil, @"no field");
+            uint8_t *arr = ((DPFnVoid)fn)(ctx);
+            long n = (long)DPLabWord(arr + 16); NSMutableArray *out = [NSMutableArray array];
+            for (long i = 0; i < n && i < 20; i++) [out addObject:DPLabWordsDesc(arr + 32 + 40 * i, 5)];
+            return reply(out, nil);
+        }
+        if ([op isEqualToString:@"browsers"] || [op isEqualToString:@"webcontents"]) {
+            if (!DPLabADKField([op isEqualToString:@"browsers"] ? @"browsersForWindowID" : @"_getWebContentsByWindowID", &fn, &ctx)) return reply(nil, @"no field");
+            DPSwiftStr w = DPSwiftString(req[@"window"]);
+            uint8_t *arr = ((DPFnStr)fn)(w.a, w.b, ctx);
+            long n = (long)DPLabWord(arr + 16); NSMutableArray *out = [NSMutableArray array];
+            for (long i = 0; i < n && i < 40; i++) {
+                id o = DPLabHeapObject((void *)DPLabWord(arr + 32 + 16 * i));
+                [out addObject:o ? DPLabDescribe(o, [req[@"desc"] boolValue]) : @"nil"];
+            }
+            return reply(out, nil);
+        }
+        // ensureWebContentsCreated(frame, windowID, contextID, tabSessionID?, configuration) -> AnyPublisher.
+        // {"frame": content pane id, "window": window id, "profile": context profile dir ("" = Default),
+        //  "session": optional TabSessionID number, "foreground": bool}. The contextID comes from allBrowserContextIDs.
+        if ([op isEqualToString:@"ensure"]) {
+            void *cfn = NULL, *cctx = NULL;
+            if (!DPLabADKField(@"allBrowserContextIDs", &cfn, &cctx) || !DPLabADKField(@"_ensureWebContentsCreated", &fn, &ctx)) return reply(nil, @"no field");
+            uint8_t *arr = ((DPFnVoid)cfn)(cctx);  // kept (+1) so the context strings stay alive
+            long n = (long)DPLabWord(arr + 16); uint8_t *cid = NULL;
+            for (long i = 0; i < n; i++) {
+                uint8_t *c = arr + 32 + 40 * i;
+                NSString *dir = DPLabSwiftStr(DPLabWord(c + 8), DPLabWord(c + 16)) ?: @"";
+                if ([dir isEqualToString:req[@"profile"] ?: @""]) cid = c;
+            }
+            if (!cid) return reply(nil, @"no such context");
+            uint8_t config[40] = { 0 };
+            config[0] = [req[@"foreground"] boolValue];
+            config[32] = 1;  // forcedViewSize: Optional<CGSize>.none
+            typedef void *(*EnsureFn)(uint64_t, uint64_t, uint64_t, uint64_t, void *, uint64_t, uint64_t, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+            DPSwiftStr f = DPSwiftString(req[@"frame"]), w = DPSwiftString(req[@"window"]);
+            BOOL hasSession = [req[@"session"] isKindOfClass:NSNumber.class];
+            void *pub = ((EnsureFn)fn)(f.a, f.b, w.a, w.b, cid, hasSession ? [req[@"session"] unsignedLongLongValue] : 0, hasSession ? 0 : 1, config, ctx);
+            id po = DPLabHeapObject(pub);
+            const void *fm = DPFieldTypeMeta(DPSwiftMetadata("9ADKClientAAV"), @"_ensureWebContentsCreated");
+            NSString *sub = [req[@"subscribe"] boolValue] && fm ? DPSinkCreationResult(pub, ((const void **)fm)[2]) : @"not subscribed";
+            return reply(@{ @"publisher": [NSString stringWithFormat:@"%p %@", pub, po ? NSStringFromClass(object_getClass(po)) : @""], @"sink": sub }, nil);
+        }
+        // {"op": "wc", "frame"}: the ArcWebContents behind a frame (getWebContents), with url, session id and
+        // its navigationController's class and methods. With "call" (a selector taking one NSURL) and "url", calls it.
+        if ([op isEqualToString:@"wc"]) {
+            if (!DPLabADKField(@"getWebContents", &fn, &ctx)) return reply(nil, @"no field");
+            typedef struct { void *obj, *wt; } DPExist;
+            typedef DPExist (*GetFn)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+            DPSwiftStr f = DPSwiftString(req[@"frame"]);
+            DPExist e = ((GetFn)fn)(f.a, f.b, ctx);
+            id wc = DPLabHeapObject(e.obj);
+            if (!wc) return reply(nil, @"no web content for that frame");
+            id web = DPSwiftValue(wc, @"webView");
+            id nav = [web respondsToSelector:@selector(navigationController)] ? [web valueForKey:@"navigationController"] : nil;
+            NSMutableArray *ms = [NSMutableArray array];
+            unsigned k = 0; Method *list = nav ? class_copyMethodList(object_getClass(nav), &k) : NULL;
+            for (unsigned i = 0; i < k; i++) [ms addObject:NSStringFromSelector(method_getName(list[i]))];
+            free(list);
+            NSString *called = @"";
+            if (req[@"call"] && req[@"url"]) {
+                id target = [req[@"on"] isEqual:@"web"] ? web : nav;
+                SEL sel = NSSelectorFromString(req[@"call"]);
+                if (![target respondsToSelector:sel]) return reply(nil, @"target does not respond to that selector");
+                NSUInteger colons = [[req[@"call"] componentsSeparatedByString:@":"] count] - 1;
+                @try {
+                    if (colons == 2) ((void (*)(id, SEL, id, id))objc_msgSend)(target, sel, [NSURL URLWithString:req[@"url"]], nil);  // load:initiatorOrigin:
+                    else ((void (*)(id, SEL, id))objc_msgSend)(target, sel, [NSURL URLWithString:req[@"url"]]);
+                    called = req[@"call"];
+                }
+                @catch (NSException *x) { called = [NSString stringWithFormat:@"exception %@", x.reason]; }
+            }
+            return reply(@{ @"webContent": NSStringFromClass(object_getClass(wc)), @"web": web ? [web description] : @"nil",
+                            @"url": [web respondsToSelector:@selector(url)] ? ([[web valueForKey:@"url"] absoluteString] ?: @"") : @"",
+                            @"navClass": nav ? NSStringFromClass(object_getClass(nav)) : @"nil", @"navMethods": ms, @"called": called }, nil);
+        }
+        if ([op isEqualToString:@"frames"]) {  // allWebContents: [WebContentFrameIdentifier: WebContentFrame]
+            if (!DPLabADKField(@"allWebContents", &fn, &ctx)) return reply(nil, @"no field");
+            uint8_t *st = ((DPFnVoid)fn)(ctx);
+            const void *vm = DPSwiftMetadata("9ADKClient15WebContentFrameV");
+            size_t stride = vm ? *(size_t *)((uint8_t *)((void **)vm)[-1] + 0x48) : 0;
+            int8_t scale = 0; DPLabRead(st + 32, &scale, 1);
+            uint8_t *keys = (uint8_t *)DPLabWord(st + 48), *vals = (uint8_t *)DPLabWord(st + 56);
+            NSMutableArray *out = [NSMutableArray array];
+            for (long b = 0; scale >= 0 && scale < 20 && b < (1L << scale); b++) {
+                if (!(DPLabWord(st + 64 + 8 * (b / 64)) & (1ULL << (b % 64)))) continue;
+                NSString *k = DPLabSwiftStr(DPLabWord(keys + 16 * b), DPLabWord(keys + 16 * b + 8));
+                [out addObject:@{ @"key": k ?: @"?", @"value": stride ? DPLabWordsDesc(vals + stride * b, stride / 8) : @[] }];
+            }
+            return reply(@{ @"frameType": vm ? DPTypeInfo(vm) : @"?", @"frames": out }, nil);
+        }
+        return reply(nil, @"unknown op");
+    }
+    // Test-lab diagnostic: the layout of a stored field's type in an object reached by walk. {"root", "tab", "path", "field"}
+    if ([cmd isEqualToString:@"objtype"]) {
+        if (!DPIsLab()) return reply(nil, @"objtype works only in the lab Dia");
+        id obj = DPLabRoot(req[@"root"], req[@"tab"]);
+        for (NSString *k in req[@"path"] ?: @[]) obj = DPLabStep(obj, k);
+        if (!obj) return reply(nil, @"nil object");
+        return reply(DPTypeInfo(DPFieldTypeMeta((__bridge const void *)object_getClass(obj), req[@"field"])), nil);
+    }
+    // Test-lab: a tab's TabModel through TabQueryUtilities._tab of a WindowBrowserContextController.
+    // {"tab": Dia tab id, "ctl": index in windowBrowserContextControllers}. Shows the content panes' ids and tabSessionIDs.
+    if ([cmd isEqualToString:@"tabmodel"]) {
+        if (!DPIsLab()) return reply(nil, @"tabmodel works only in the lab Dia");
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        Ivar iv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
+        if (!iv) return reply(nil, @"no controller");
+        uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(iv);
+        typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        TabFn fn = (TabFn)DPLabWord(q + 144); void *fctx = (void *)DPLabWord(q + 152);
+        if (!fn || ![req[@"tab"] isKindOfClass:NSString.class]) return reply(nil, @"bad tab id");
+        DPSwiftStr tid = DPSwiftString(req[@"tab"]);  // Identifier<TabModel> wraps a String
+        uint8_t *res = calloc(1, 1024);
+        fn(res, tid.a, tid.b, fctx);
+        NSMutableDictionary *out = [@{ @"model": DPLabWordsDesc(res, 38) } mutableCopy];
+        NSMutableArray *arrays = [NSMutableArray array];
+        for (int i = 0; i < 6; i++) {
+            uint8_t *a = (uint8_t *)DPLabWord(res + 16 + 8 * i);
+            id o = DPLabHeapObject(a);
+            if (!o || ![NSStringFromClass(object_getClass(o)) containsString:@"ArrayStorage"]) continue;
+            long n = (long)DPLabWord(a + 16);
+            [arrays addObject:@{ @"word": @(i), @"class": NSStringFromClass(object_getClass(o)), @"count": @(n), @"first": n ? DPLabWordsDesc(a + 32, 32) : @[] }];
+        }
+        out[@"arrays"] = arrays;
+        free(res);  // leaks the copied model's references on purpose: lab only
+        return reply(out, nil);
+    }
+    if ([cmd isEqualToString:@"ensurelog"]) return reply(DPEnsureLog ?: @[], nil);
+    // Test-lab: makes a new Recents tab in any space of the first window through Dia's own tab store,
+    // TabStoreUtilities._createTab(TabModel, InsertionLocation), on that space's WindowBrowserContextController.
+    // {"from": a tab id in that space to copy, "space": space name, "url"}. The copy gets a new tab id, a new
+    // content pane id, the url, and no TabSessionID. Old references in the copy are leaked on purpose (lab only).
+    if ([cmd isEqualToString:@"createtab"]) {
+        if (!DPIsLab()) return reply(nil, @"createtab works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"createtab needs Dia 1.63");
+        id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
+        for (id q in [sw valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) prof = q;
+        Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;  // SpaceID wraps a String
+        uint8_t *pb = (uint8_t *)(__bridge void *)prof;
+        NSString *spaceID = spv ? DPLabSwiftStr(DPLabWord(pb + ivar_getOffset(spv)), DPLabWord(pb + ivar_getOffset(spv) + 8)) : nil, *windowID = [sw valueForKey:@"windowId"];
+        if (![spaceID isKindOfClass:NSString.class] || !windowID) return reply(nil, @"no such space");
+        id ctls = DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers");
+        typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        uint8_t *model = calloc(1, 1024); id ctl = nil;
+        for (int i = 0; i < 8 && !ctl; i++) {
+            id c = DPLabStep(ctls, [NSString stringWithFormat:@"{%d", i]);
+            Ivar qv = c ? class_getInstanceVariable(object_getClass(c), "tabQueryUtilities") : NULL;
+            if (!qv) continue;
+            uint8_t *q = (uint8_t *)(__bridge void *)c + ivar_getOffset(qv);
+            DPSwiftStr tid = DPSwiftString(req[@"from"]);
+            memset(model, 0, 1024);
+            ((TabFn)DPLabWord(q + 144))(model, tid.a, tid.b, (void *)DPLabWord(q + 152));
+            if (DPLabWord(model + 8)) ctl = c;  // Optional<TabModel>: a non-empty id string means .some
+        }
+        if (!ctl) { free(model); return reply(nil, @"no controller knows that tab"); }
+        // New content pane: a copy of the first pane, with a new id, the url, and no TabSessionID.
+        const void *paneMeta = DPSwiftMetadata("9TabModels19TabContentPaneModelV");
+        size_t stride = *(size_t *)((uint8_t *)((void **)paneMeta)[-1] + 0x48);
+        void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
+        uint8_t *oldKeys = (uint8_t *)DPLabWord(model + 48), *oldVals = (uint8_t *)DPLabWord(model + 56);
+        if (!oldKeys || !oldVals || DPLabWord(oldVals + 16) < 1) { free(model); return reply(nil, @"tab has no content pane"); }
+        if ([req[@"dry"] boolValue]) {  // Shows the URL words of the source pane and of the new URL, and writes nothing.
+            struct { void *a, *b; } u = { 0 };
+            DPSwiftURL([NSURL URLWithString:req[@"url"] ?: @"https://example.org/"], (DPURLValue *)&u);
+            NSString *(^w)(void *) = ^(void *p) { Dl_info di = { 0 }; dladdr(p, &di); return [NSString stringWithFormat:@"%p %s %s", p, di.dli_fname ? strrchr(di.dli_fname, '/') + 1 : "-", di.dli_sname ?: "-"]; };
+            void *oa = (void *)DPLabWord(oldVals + 48), *ob = (void *)DPLabWord(oldVals + 56);
+            free(model);
+            return reply(@{ @"old": @[ w(oa), w(ob), NSStringFromClass(object_getClass((__bridge id)oa)) ?: @"?" ], @"new": @[ w(u.a), w(u.b), NSStringFromClass(object_getClass((__bridge id)u.a)) ?: @"?" ] }, nil);
+        }
+        NSString *paneID = NSUUID.UUID.UUIDString, *tabID = NSUUID.UUID.UUIDString;
+        uint8_t *keys = alloc(*(void **)oldKeys, 32 + 16, 7);
+        *(uint64_t *)(keys + 16) = 1; *(uint64_t *)(keys + 24) = 2;
+        DPSwiftStr ps = DPSwiftString(paneID); memcpy(keys + 32, &ps, 16);
+        uint8_t *vals = alloc(*(void **)oldVals, 32 + stride, 7);
+        *(uint64_t *)(vals + 16) = 1; *(uint64_t *)(vals + 24) = 2;
+        uint8_t *pane = vals + 32;
+        ((void *(*)(void *, void *, const void *))DPVWT(paneMeta, 2))(pane, oldVals + 32, paneMeta);  // initializeWithCopy
+        DPSwiftStr ps2 = DPSwiftString(paneID); memcpy(pane, &ps2, 16);
+        if (req[@"url"]) {
+            DPURLValue u = { 0 };
+            if (!DPSwiftURL([NSURL URLWithString:req[@"url"]], &u) || !u.obj || !u.wt) { free(model); return reply(nil, @"bad url"); }
+            memcpy(pane + 16, &u, 16);                  // variant .webContent(TabWebContentModel): url
+            memset(pane + 32, 0, 16);                   // title: nil
+        }
+        memset(pane + 104, 0, 8); pane[112] = 1;        // tabSessionID: nil
+        DPSwiftStr ts = DPSwiftString(tabID); memcpy(model, &ts, 16);
+        *(void **)(model + 48) = keys; *(void **)(model + 56) = vals;
+        // InsertionLocation: parent .container(.window(spaceID, windowID)) at 0, position .fromStart(0) at 40.
+        uint8_t loc[64] = { 0 };
+        DPSwiftStr s1 = DPSwiftString(spaceID), s2 = DPSwiftString(windowID);
+        memcpy(loc, &s1, 16); memcpy(loc + 16, &s2, 16); loc[32] = 0;
+        *(int64_t *)(loc + 40) = [req[@"index"] longValue]; loc[48] = 0;
+        Ivar sv = class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities");
+        uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
+        typedef void (*CreateFn)(void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        ((CreateFn)DPLabWord(st + 16))(model, loc, (void *)DPLabWord(st + 24));
+        return reply(@{ @"tab": tabID, @"pane": paneID, @"space": req[@"space"], @"spaceID": spaceID, @"window": windowID }, nil);
+    }
+    // Test-lab: a new tab through the window's WindowTabUtilities._createTab, with selection
+    // .loadInBackground and a location in a space ("space" name, "ctl" controller index, "url", "index").
+    if ([cmd isEqualToString:@"bgtab"]) {
+        if (!DPIsLab()) return reply(nil, @"bgtab works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"bgtab needs Dia 1.63");
+        id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
+        for (id q in [sw valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) prof = q;
+        Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;
+        uint8_t *pb = (uint8_t *)(__bridge void *)prof;
+        NSString *spaceID = spv ? DPLabSwiftStr(DPLabWord(pb + ivar_getOffset(spv)), DPLabWord(pb + ivar_getOffset(spv) + 8)) : nil, *windowID = [sw valueForKey:@"windowId"];
+        if (!spaceID || !windowID) return reply(nil, @"no such space");
+        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+        if (!utils) return reply(nil, uerr);
+
+        if (req[@"info"]) {  // the static address of closure fields of WindowTabUtilities, by offset, and their contexts
+            NSMutableArray *out = [NSMutableArray array];
+            for (NSNumber *o in req[@"info"]) {
+                void *f = (void *)DPLabWord(utils + o.intValue), *c = (void *)DPLabWord(utils + o.intValue + 8); Dl_info di = { 0 };
+                dladdr(f, &di);
+                [out addObject:[NSString stringWithFormat:@"%@ 0x%lx %s ctx=%@", o, (uintptr_t)f - (uintptr_t)di.dli_fbase + 0x100000000UL, di.dli_fname ? strrchr(di.dli_fname, '/') + 1 : "-", DPLabHeapObject(c) ? NSStringFromClass(object_getClass(DPLabHeapObject(c))) : [NSString stringWithFormat:@"%p", c]]];
+            }
+            free(utils); return reply(out, nil);
+        }
+        // TabCreationOptions: every Optional field nil, then the fields this call sets.
+        const void *optMeta = DPSwiftMetadata("18WindowTabUtilities18TabCreationOptionsV");
+        const void *ccoMeta = DPSwiftMetadata("18WindowTabUtilities18TabCreationOptionsV22ContentCreationOptionsV");
+        const void *urlpMeta = DPSwiftMetadata("18WindowTabUtilities18TabCreationOptionsV22ContentCreationOptionsV18InitializationTypeO27URLInitializationParametersV");
+        const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy18WindowTabUtilities18TabCreationOptionsV22ContentCreationOptionsVG");
+        if (!optMeta || !ccoMeta || !urlpMeta || !arrMeta) { free(utils); return reply(nil, @"missing type metadata"); }
+        void (^nones)(uint8_t *, const void *, NSSet *) = ^(uint8_t *base, const void *meta, NSSet *skip) {
+            NSDictionary *f = DPSwiftStructFields(meta);
+            for (NSString *k in f) {
+                if ([skip containsObject:k]) continue;
+                const void *fm = DPFieldTypeMeta(meta, k);
+                if (fm && *(uintptr_t *)fm == 0x202) DPStoreNone(base + [f[k][0] unsignedLongValue], ((const void **)fm)[2]);
+            }
+        };
+        NSString *tabID = NSUUID.UUID.UUIDString, *paneID = NSUUID.UUID.UUIDString;
+        DPURLValue u = { 0 };
+        if (!DPSwiftURL([NSURL URLWithString:req[@"url"]], &u) || !u.obj) { free(utils); return reply(nil, @"bad url"); }
+        size_t stride = *(size_t *)((uint8_t *)((void **)ccoMeta)[-1] + 0x48);
+        void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
+        uint8_t *arr = alloc(arrMeta, 32 + stride, 7);
+        *(uint64_t *)(arr + 16) = 1; *(uint64_t *)(arr + 24) = 2;
+        uint8_t *cco = arr + 32; memset(cco, 0, stride);
+        nones(cco, ccoMeta, [NSSet setWithObjects:@"contentPaneID", nil]);
+        DPSwiftStr ps = DPSwiftString(paneID); memcpy(cco, &ps, 16);           // contentPaneID: some
+        uint8_t *up = cco + 16;                                               // initializationType .url (tag 0 at +104)
+        nones(up, urlpMeta, [NSSet set]);
+        memcpy(up, &u, 16); up[32] = 0; up[33] = 0; up[104] = 0;
+        cco[121] = 0;                                                         // startsMinimized
+        uint8_t *opt = calloc(1, 512);
+        nones(opt, optMeta, [NSSet setWithObjects:@"tabID", @"location", @"selectionOptions", nil]);
+        DPSwiftStr ts = DPSwiftString(tabID); memcpy(opt, &ts, 16);
+        *(void **)(opt + 16) = arr;
+        opt[24] = [req[@"select"] boolValue] ? 1 : 0;                         // .loadInBackground
+        DPSwiftStr s1 = DPSwiftString(spaceID), s2 = DPSwiftString(windowID);
+        memcpy(opt + 32, &s1, 16); memcpy(opt + 48, &s2, 16); opt[64] = 0;    // .container(.window(space, window))
+        *(int64_t *)(opt + 72) = [req[@"index"] longValue]; opt[80] = 0;      // .fromStart(index)
+        opt[272] = 0; opt[273] = 1; opt[274] = 1;                             // no window activation, no upsell, no toast
+        typedef void (*CreateFn)(void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        ((CreateFn)DPLabWord(utils + 80))(opt, (void *)DPLabWord(utils + 88));
+        return reply(@{ @"tab": tabID, @"pane": paneID, @"space": req[@"space"], @"spaceID": spaceID }, nil);
+    }
+    // Test-lab: a WindowTabUtilities closure of type (Identifier<TabModel>) -> (), by offset: 256 _dismissTab,
+    // 336 _selectTab, 672 _revealTabInCompactGroup. {"ctl", "at": offset, "tab"}
+    if ([cmd isEqualToString:@"wtutab"]) {
+        if (!DPIsLab()) return reply(nil, @"wtutab works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"wtutab needs Dia 1.63");
+        int at = [req[@"at"] intValue];
+        if (at != 256 && at != 336 && at != 672) return reply(nil, @"offset not allowed");
+        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+        if (!utils) return reply(nil, uerr);
+        DPSwiftStr t = DPSwiftString(req[@"tab"]);
+        typedef void (*Fn)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        ((Fn)DPLabWord(utils + at))(t.a, t.b, (void *)DPLabWord(utils + at + 8));
+        free(utils);
+        return reply(@{ @"called": @(at) }, nil);
+    }
+    // Test-lab: WindowTabUtilities._closeUncontainedTabContents(tabs, nil): closes tabs that no container holds.
+    // Identifier<TabModel> has the layout of String, so the set uses _ContiguousArrayStorage<String>. {"ctl", "tabs"}
+    if ([cmd isEqualToString:@"closeuncontained"]) {
+        if (!DPIsLab()) return reply(nil, @"closeuncontained works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"closeuncontained needs Dia 1.63");
+        NSArray *tabs = req[@"tabs"];
+        const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCySSG");
+        if (!tabs.count || tabs.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 tabs");
+        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+        if (!utils) return reply(nil, uerr);
+        void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
+        uint8_t *arr = alloc(arrMeta, 32 + 16 * tabs.count, 7);
+        *(uint64_t *)(arr + 16) = tabs.count; *(uint64_t *)(arr + 24) = 2 * tabs.count;
+        for (NSUInteger i = 0; i < tabs.count; i++) { DPSwiftStr ts = DPSwiftString(tabs[i]); memcpy(arr + 32 + 16 * i, &ts, 16); }
+        typedef void (*Fn)(void *, void *, void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        ((Fn)DPLabWord(utils + 192))(NULL, arr, NULL, NULL, (void *)DPLabWord(utils + 200));
+        free(utils);
+        return reply(@{ @"closed": tabs }, nil);
+    }
+    // Test-lab: WindowTabUtilities._closeContentPanes(panes, behavior, false, false, reason, source, nil).
+    // {"ctl", "panes": [ids], "behavior": 0 preserve .. 4, "source": 4 programmatic}
+    if ([cmd isEqualToString:@"closepanes"]) {
+        if (!DPIsLab()) return reply(nil, @"closepanes works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"closepanes needs Dia 1.63");
+        NSArray *panes = req[@"panes"];
+        const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy17ContentPaneModels13ContentPaneIDVG");
+        if (!panes.count || panes.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 panes");
+        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+        if (!utils) return reply(nil, uerr);
+        void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
+        uint8_t *arr = alloc(arrMeta, 32 + 16 * panes.count, 7);
+        *(uint64_t *)(arr + 16) = panes.count; *(uint64_t *)(arr + 24) = 2 * panes.count;
+        for (NSUInteger i = 0; i < panes.count; i++) { DPSwiftStr ps = DPSwiftString(panes[i]); memcpy(arr + 32 + 16 * i, &ps, 16); }
+        DPSwiftStr reason = DPSwiftString(req[@"reason"] ?: @"lab");
+        typedef void (*CloseFn)(void *, void *, uint8_t, uint8_t, uint8_t, uint64_t, uint64_t, uint8_t, void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        // OrderedSet: hash storage nil (small set), then the elements array.
+        ((CloseFn)DPLabWord(utils + 208))(NULL, arr, [req[@"behavior"] unsignedCharValue], 0, 0, reason.a, reason.b, req[@"source"] ? [req[@"source"] unsignedCharValue] : 4, NULL, NULL, (void *)DPLabWord(utils + 216));
+        free(utils);
+        return reply(@{ @"closed": panes }, nil);
+    }
+    // Test-lab: TabStoreUtilities._processPendingMutationsSynchronously on controller "ctl": writes pending tab changes now.
+    if ([cmd isEqualToString:@"flushtabs"]) {
+        if (!DPIsLab()) return reply(nil, @"flushtabs works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"flushtabs needs Dia 1.63");
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
+        if (!sv) return reply(nil, @"no controller");
+        uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
+        ((DPFnVoid)DPLabWord(st + 464))((void *)DPLabWord(st + 472));
+        return reply(@{ @"flushed": @YES }, nil);
+    }
+    // Test-lab: TabQueryUtilities._softDeletedWindowIDs (offset 800), and for "window" the item count of
+    // _windowItemIDsAcrossSpaces (offset 688). With "restore": TabStoreUtilities._restoreWindow (offset 320).
+    if ([cmd isEqualToString:@"storewindows"]) {
+        if (!DPIsLab()) return reply(nil, @"storewindows works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"storewindows needs Dia 1.63");
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        Ivar qv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
+        Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
+        if (!qv || !sv) return reply(nil, @"no controller");
+        uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(qv), *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        uint8_t *arr = ((DPFnVoid)DPLabWord(q + 800))((void *)DPLabWord(q + 808));
+        long n = arr ? (long)DPLabWord(arr + 16) : 0; NSMutableArray *ids = [NSMutableArray array];
+        for (long i = 0; i < n && i < 50; i++) [ids addObject:DPLabSwiftStr(DPLabWord(arr + 32 + 16 * i), DPLabWord(arr + 40 + 16 * i)) ?: @"?"];
+        out[@"softDeletedWindows"] = ids;
+        if (req[@"window"]) {
+            DPSwiftStr w = DPSwiftString(req[@"window"]);
+            // OrderedSet<TabItem.ID> comes back in two registers: hash storage, elements array. The count is enough.
+            typedef struct { void *storage, *elements; } DPOSet;
+            typedef DPOSet (*SetFn2)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+            DPOSet os = ((SetFn2)DPLabWord(q + 688))(w.a, w.b, (void *)DPLabWord(q + 696));
+            long ni = os.elements ? (long)DPLabWord((uint8_t *)os.elements + 16) : -1;
+            out[@"windowItems"] = @(ni);
+            NSMutableArray *items = [NSMutableArray array];  // TabItem.ID: String, then the case byte (0 tab, 1 group); stride 24
+            for (long i = 0; i < ni && i < 50; i++) { uint8_t *e = (uint8_t *)os.elements + 32 + 24 * i, tg = 9; DPLabRead(e + 16, &tg, 1); [items addObject:[NSString stringWithFormat:@"%@ %@", tg == 0 ? @"tab" : @"group", DPLabSwiftStr(DPLabWord(e), DPLabWord(e + 8)) ?: @"?"]]; }
+            out[@"items"] = items;
+            if ([req[@"restore"] boolValue]) {
+                DPSwiftStr w2 = DPSwiftString(req[@"window"]);
+                typedef BOOL (*RFn)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+                out[@"restored"] = @(((RFn)DPLabWord(st + 320))(w2.a, w2.b, (void *)DPLabWord(st + 328)));
+            }
+        }
+        return reply(out, nil);
+    }
+    // Test-lab: TabStoreUtilities._moveItems (offset 96): moves tabs into .container(.window(space, window)) at
+    // .fromEnd(0), style .includingLeadingMovedItem. {"ctl", "tabs": [ids], "space": name}
+    if ([cmd isEqualToString:@"moveitems"]) {
+        if (!DPIsLab()) return reply(nil, @"moveitems works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"moveitems needs Dia 1.63");
+        NSArray *tabs = req[@"tabs"];
+        const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy9TabModels7TabItemO2IDOG");
+        if (!tabs.count || tabs.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 tabs");
+        id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
+        for (id qq in [sw valueForKey:@"appleScriptProfiles"]) if ([[qq valueForKey:@"name"] isEqual:req[@"space"]]) prof = qq;
+        Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;
+        uint8_t *pb = (uint8_t *)(__bridge void *)prof;
+        NSString *spaceID = spv ? DPLabSwiftStr(DPLabWord(pb + ivar_getOffset(spv)), DPLabWord(pb + ivar_getOffset(spv) + 8)) : nil, *windowID = [sw valueForKey:@"windowId"];
+        if (!spaceID || !windowID) return reply(nil, @"no such space");
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
+        if (!sv) return reply(nil, @"no controller");
+        uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
+        void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
+        uint8_t *arr = alloc(arrMeta, 32 + 24 * tabs.count, 7);
+        *(uint64_t *)(arr + 16) = tabs.count; *(uint64_t *)(arr + 24) = 2 * tabs.count;
+        for (NSUInteger i = 0; i < tabs.count; i++) { uint8_t *e = arr + 32 + 24 * i; memset(e, 0, 24); DPSwiftStr ts = DPSwiftString(tabs[i]); memcpy(e, &ts, 16); e[16] = 0; }
+        uint8_t loc[64] = { 0 };
+        DPSwiftStr s1 = DPSwiftString(spaceID), s2 = DPSwiftString(windowID);
+        memcpy(loc, &s1, 16); memcpy(loc + 16, &s2, 16); loc[32] = 0;
+        *(int64_t *)(loc + 40) = 0; loc[48] = 1;                              // .fromEnd(0)
+        typedef BOOL (*MoveFn)(void *, void *, void *, uint8_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        BOOL ok = ((MoveFn)DPLabWord(st + 96))(NULL, arr, loc, 0, (void *)DPLabWord(st + 104));
+        return reply(@{ @"moved": @(ok), @"window": windowID, @"spaceID": spaceID }, nil);
+    }
+    // Test-lab: the content panes of a tab from TabQueryUtilities._tab: id, tabSessionID, title. It reads
+    // only typed fields, never probes words as objects. {"ctl", "tab"}
+    if ([cmd isEqualToString:@"tabpanes"]) {
+        if (!DPIsLab()) return reply(nil, @"tabpanes works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"tabpanes needs Dia 1.63");
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        Ivar qv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
+        if (!qv || !req[@"tab"]) return reply(nil, @"no controller or tab");
+        uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(qv);
+        typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        uint8_t model[1024] = { 0 };
+        DPSwiftStr tid = DPSwiftString(req[@"tab"]);
+        ((TabFn)DPLabWord(q + 144))(model, tid.a, tid.b, (void *)DPLabWord(q + 152));
+        if (!DPLabWord(model + 8)) return reply(nil, @"no such tab in that controller");
+        const void *paneMeta = DPSwiftMetadata("9TabModels19TabContentPaneModelV");
+        size_t stride = *(size_t *)((uint8_t *)((void **)paneMeta)[-1] + 0x48);
+        uint8_t *vals = (uint8_t *)DPLabWord(model + 56);
+        long n = vals ? (long)DPLabWord(vals + 16) : 0;
+        NSMutableArray *out = [NSMutableArray array];
+        for (long i = 0; i < n && i < 8; i++) {
+            uint8_t *pn = vals + 32 + stride * i, tag = 1, vtag = 0;
+            DPLabRead(pn + 112, &tag, 1); DPLabRead(pn + 72, &vtag, 1);
+            NSMutableDictionary *d = [@{ @"pane": DPLabSwiftStr(DPLabWord(pn), DPLabWord(pn + 8)) ?: @"?", @"variant": @(vtag) } mutableCopy];
+            d[@"tabSessionID"] = tag == 0 ? @(DPLabWord(pn + 104)) : [NSNull null];
+            if (vtag == 0) d[@"title"] = DPLabSwiftStr(DPLabWord(pn + 32), DPLabWord(pn + 40)) ?: [NSNull null];
+            [out addObject:d];
+        }
+        return reply(@{ @"tab": req[@"tab"], @"panes": out }, nil);
+    }
+    // Test-lab: TabStoreUtilities._moveContent(pane, tab, position) on controller "ctl". Moves a content pane
+    // into a tab. {"pane", "tab", "index", "end": true for .fromEnd}
+    if ([cmd isEqualToString:@"movecontent"]) {
+        if (!DPIsLab()) return reply(nil, @"movecontent works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"movecontent needs Dia 1.63");
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
+        if (!sv || !req[@"pane"] || !req[@"tab"]) return reply(nil, @"no controller, pane or tab");
+        uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
+        DPSwiftStr p = DPSwiftString(req[@"pane"]), t = DPSwiftString(req[@"tab"]);
+        typedef BOOL (*MoveFn)(uint64_t, uint64_t, uint64_t, uint64_t, int64_t, uint8_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        BOOL ok = ((MoveFn)DPLabWord(st + 128))(p.a, p.b, t.a, t.b, [req[@"index"] longValue], [req[@"end"] boolValue] ? 1 : 0, (void *)DPLabWord(st + 136));
+        NSMutableDictionary *out = [@{ @"moved": @(ok) } mutableCopy];
+        if (req[@"closeTab"]) {  // then, in the same main-queue turn, close the emptied tab through WindowTabUtilities._closeTabs
+            Ivar qv = class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities");
+            uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(qv);
+            typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+            uint8_t model[1024] = { 0 };
+            DPSwiftStr ct = DPSwiftString(req[@"closeTab"]);
+            ((TabFn)DPLabWord(q + 144))(model, ct.a, ct.b, (void *)DPLabWord(q + 152));
+            out[@"closeTabStillInStore"] = @(DPLabWord(model + 8) != 0);
+            NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+            const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCySSG");
+            if (!utils || !arrMeta) return reply(nil, uerr ?: @"no array type");
+            void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
+            uint8_t *arr = alloc(arrMeta, 48, 7);
+            *(uint64_t *)(arr + 16) = 1; *(uint64_t *)(arr + 24) = 2;
+            DPSwiftStr ct2 = DPSwiftString(req[@"closeTab"]); memcpy(arr + 32, &ct2, 16);
+            DPSwiftStr reason = DPSwiftString(@"lab");
+            typedef void (*CloseTabsFn)(void *, void *, uint8_t, uint8_t, uint8_t, uint64_t, uint64_t, uint8_t, void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+            // (tabs, behavior, false, false, reason, scope nil = 2, completion nil)
+            ((CloseTabsFn)DPLabWord(utils + 160))(NULL, arr, req[@"behavior"] ? [req[@"behavior"] unsignedCharValue] : 2, 0, 0, reason.a, reason.b, 2, NULL, NULL, (void *)DPLabWord(utils + 168));
+            free(utils);
+            out[@"closedTab"] = req[@"closeTab"];
+        }
+        return reply(out, nil);
+    }
+    // Test-lab diagnostic: the cases of an enum type, payload cases first, with payload types.
+    // {"type": mangled name, "path": [field names from a struct type]}.
+    if ([cmd isEqualToString:@"enuminfo"]) {
+        if (!DPIsLab()) return reply(nil, @"enuminfo works only in the lab Dia");
+        const void *m = DPSwiftMetadata([req[@"type"] UTF8String]);
+        for (NSString *k in req[@"path"] ?: @[]) m = [k isEqual:@"?"] ? (m ? ((const void **)m)[2] : NULL) : DPFieldTypeMeta(m, k);
+        if (!m) return reply(nil, @"no type");
+        uintptr_t kind = *(uintptr_t *)m;
+        if (kind != 0x201 && kind != 0x202) return reply(DPTypeInfo(m), nil);
+        const uint8_t *desc = ((const uint8_t **)m)[1], *fd = DPRel(desc + 16);
+        uint32_t npay = *(const uint32_t *)(desc + 20) & 0xFFFFFF, nempty = *(const uint32_t *)(desc + 24);
+        const void *(*get)(const char *, size_t, const void *, const void *const *) = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
+        NSMutableArray *cases = [NSMutableArray array];
+        uint16_t recSize = fd ? *(const uint16_t *)(fd + 10) : 0; uint32_t nrec = fd ? *(const uint32_t *)(fd + 12) : 0;
+        for (uint32_t i = 0; i < nrec; i++) {
+            const uint8_t *rec = fd + 16 + i * recSize;
+            const char *name = DPRel(rec + 8); const uint8_t *type = DPRel(rec + 4);
+            const void *pm = type ? get((const char *)type, DPMangledLen(type), desc, (const void *const *)((const void **)m + 2)) : NULL;
+            [cases addObject:[NSString stringWithFormat:@"%u %s%@", i, name ?: "?", pm ? [NSString stringWithFormat:@" (%@ size=%zu)", DPTypeName(pm), DPSwiftSize(pm)] : @""]];
+        }
+        return reply(@{ @"type": DPTypeName(m), @"size": @(DPSwiftSize(m)), @"payloadCases": @(npay), @"emptyCases": @(nempty), @"cases": cases }, nil);
+    }
+    // Test-lab diagnostic: String-typed ivars of an object (two words) and the String keys of
+    // Dictionary ivars whose key type is a String wrapper. {"root", "tab", "path", "strings": [...], "dicts": [...]}
+    if ([cmd isEqualToString:@"strfields"]) {
+        if (!DPIsLab()) return reply(nil, @"strfields works only in the lab Dia");
+        id obj = DPLabRoot(req[@"root"], req[@"tab"]);
+        for (NSString *k in req[@"path"] ?: @[]) obj = DPLabStep(obj, k);
+        if (!obj) return reply(nil, @"nil object");
+        uint8_t *base = (uint8_t *)(__bridge void *)obj; NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        for (NSString *n in req[@"strings"] ?: @[]) { Ivar iv = class_getInstanceVariable(object_getClass(obj), n.UTF8String); if (iv) out[n] = DPLabSwiftStr(DPLabWord(base + ivar_getOffset(iv)), DPLabWord(base + ivar_getOffset(iv) + 8)) ?: @"?"; }
+        for (NSString *n in req[@"dicts"] ?: @[]) {
+            Ivar iv = class_getInstanceVariable(object_getClass(obj), n.UTF8String); if (!iv) continue;
+            uint8_t *st = (uint8_t *)DPLabWord(base + ivar_getOffset(iv)); int8_t scale = 0; DPLabRead(st + 32, &scale, 1);
+            uint8_t *keys = (uint8_t *)DPLabWord(st + 48); NSMutableArray *ks = [NSMutableArray array];
+            for (long b = 0; keys && scale >= 0 && scale < 16 && b < (1L << scale); b++)
+                if (DPLabWord(st + 64 + 8 * (b / 64)) & (1ULL << (b % 64))) [ks addObject:DPLabSwiftStr(DPLabWord(keys + 16 * b), DPLabWord(keys + 16 * b + 8)) ?: @"?"];
+            out[n] = ks;
+        }
+        return reply(out, nil);
     }
     if ([cmd isEqualToString:@"trace_start"]) { DPTraceInstall(); DPTraceLog = [NSMutableArray array]; return reply(@{ @"tracing": @YES }, nil); }
     if ([cmd isEqualToString:@"trace_read"]) { NSArray *log = DPTraceLog ?: @[]; if ([req[@"stop"] boolValue]) DPTraceLog = nil; return reply(log, nil); }

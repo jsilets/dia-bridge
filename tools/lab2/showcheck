@@ -1,0 +1,13 @@
+#!/bin/sh
+# showcheck TAB OUT.png: lists the Chromium tabs for the test urls, shows Second in the invisible lab window, renders
+# the tab strip, reads the tab's panes and the hidden controller, lists the Chromium tabs again, and shows Work again.
+H=~/DiaLab2/bin/h; C=~/DiaLab2/bin/cli
+q() { ~/DiaLab2/bin/atabs; }
+CTL=${3:-1}
+echo "chromium before:"; q
+$H '{"cmd":"labdo","op":"space","space":"Second"}' >/dev/null; $H '{"cmd":"labquiet"}' >/dev/null; sleep 2
+$H "{\"cmd\":\"snap\",\"tab\":\"$1\",\"upto\":\"TabStrip.TabStripContainerView\",\"path\":\"$2\"}" | head -c 90; echo
+$H "{\"cmd\":\"tabpanes\",\"ctl\":$CTL,\"tab\":\"$1\"}"; echo
+$H "{\"cmd\":\"strfields\",\"root\":\"windowcontroller\",\"path\":[\"viewModel\",\"delegate\",\"!windowBrowserContextControllers\",\"{$CTL\"],\"dicts\":[\"contentPaneControllers\",\"tabPresentationControllers\"]}"; echo
+echo "chromium while shown:"; q
+$H '{"cmd":"labdo","op":"space","space":"Work"}' >/dev/null; $H '{"cmd":"labquiet"}' >/dev/null

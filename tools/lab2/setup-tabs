@@ -1,0 +1,23 @@
+#!/usr/bin/python3
+# Makes test tabs in lab2: 4 Recents tabs in the shown space (through the extension), then moves 3 of
+# them to the other space with the scripting move, so they sleep there. Prints the resulting tab ids.
+import json, subprocess, time
+H = '/Users/josh/DiaLab2/bin/h'; C = '/Users/josh/DiaLab2/bin/cli'
+def h(req): return json.loads(subprocess.run([H, json.dumps(req)], capture_output=True, text=True).stdout)['res']
+def cli(*a): return json.loads(subprocess.run([C, *a], capture_output=True, text=True).stdout)
+spaces = h({'cmd': 'spacetabs', 'all': True})
+shown = [s for s in spaces if s['shown']][0]; other = [s for s in spaces if not s['shown']][0]
+cwid = h({'cmd': 'shownwindow', 'window': shown['window']})['chromeWindowId']
+idx = None
+for i in range(4):
+    try:
+        ws = cli('debug_call_on', '--index', str(i), '--path', 'windows.getAll', '--args', '[{}]')
+        if any(w['id'] == cwid for w in ws): idx = i; break
+    except Exception: pass
+urls = ['https://example.com/?a1', 'https://example.org/?a2', 'https://example.net/?a3', 'https://example.com/?keep']
+for u in urls: cli('debug_call_on', '--index', str(idx), '--path', 'tabs.create', '--args', json.dumps([{'url': u, 'active': False, 'windowId': cwid}]))
+time.sleep(3)
+tabs = [t for t in h({'cmd': 'spacetabs', 'all': True, 'space': shown['space']})[0]['tabs'] if '?a' in t['url']]
+for t in tabs: h({'cmd': 'labdo', 'op': 'move', 'tab': t['id'], 'space': other['space']})
+time.sleep(2)
+for s in h({'cmd': 'spacetabs', 'all': True}): print(s['space'], 'shown' if s['shown'] else 'hidden', s['window'], [(t['id'], t['url']) for t in s['tabs']])
