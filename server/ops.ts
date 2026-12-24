@@ -20,6 +20,8 @@ export const state = {
   handoffs: new Map<string, { message: string; done: boolean; tabId?: number; created: number }>(),
   agentWindows: new Set<number>(),                   // Chromium window ids of the hidden agent window, one per profile
   needs: new Map<number, { agent: string; reason: string; since: number }>(), // tabs that wait for the user's own hands
+  lines: new Map<number, { agent: string; text: string; at: number }>(),      // the line under each agent tab's title
+  refNames: new Map<number, Map<string, string>>(),  // tabId -> ref -> what the element says, for the line
 };
 type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened" | "hidden"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string };
 
@@ -29,16 +31,30 @@ export function agentLabel(agent: string): string {
   if (a.includes("codex")) return "Codex";
   if (a.includes("gemini")) return "Gemini";
   if (a.includes("cursor")) return "Cursor";
+  if (/\bgpt|openai|chatgpt/.test(a)) return "GPT";
   const word = agent.replace(/[-_]+/g, " ").trim().split(/\s+/)[0] || "Agent";
   return word[0].toUpperCase() + word.slice(1);
 }
-const groupTitle = (agent: string) => `${agentLabel(agent)} · working`;
+// An agent's group carries only its name. The tab rows show what the agent does.
+const groupTitle = (agent: string) => agentLabel(agent);
+const AGENT_NAMES = new Set(["Claude", "Codex", "Gemini", "Cursor", "GPT"]);
+
+// ---------- the line under the tab title ----------
+// Each action sets one short line for its tab: the agent's own words when it passes `intent`,
+// or a line dia-bridge writes from the action itself. Dia shows it under the tab's title.
+function setLine(ctx: Ctx, tabId: number, text: string) {
+  if (state.needs.has(tabId) && !text.startsWith("Needs")) return; // the user's step stays on show until it is done
+  state.lines.set(tabId, { agent: ctx.agent, text: text.replace(/\s+/g, " ").trim().slice(0, 80), at: Date.now() });
+}
+const hostOf = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "the page"; } };
+const quoted = (tabId: number, ref: string) => { const n = state.refNames.get(tabId)?.get(ref); return n ? `"${n.slice(0, 40)}"` : ref; };
+const intent = { type: "string", description: "Optional: what you are doing, in a few words, such as \"Filling the vendor form\". Dia shows it under the tab title." };
 const groupColor = (agent: string) => COLORS[agentLabel(agent).toLowerCase()] ?? "grey";
 
 // ---------- needs you ----------
 // dia-bridge decides when a tab needs the user, not the agent. After each action it checks the page
-// for a step only the user may do. The tab's agent group then turns into "<Agent> · needs you" with
-// a bell icon, and every action on the tab stops until the step is gone.
+// for a step only the user may do. The tab's line then says what the user must do, macOS shows a
+// notification, and every action on the tab stops until the step is gone.
 const BLOCKER_JS = `(() => {
   const vis = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
   const any = sel => [...document.querySelectorAll(sel)].some(vis);
@@ -48,21 +64,12 @@ const BLOCKER_JS = `(() => {
   if (any('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"]')) return 'a captcha';
   return '';
 })()`;
-const needsTitle = (agent: string) => `${agentLabel(agent)} · needs you`;
 
 async function blockerOf(ctx: Ctx, tabId: number): Promise<string> {
   try {
     const r = await cdp(ctx, tabId, "Runtime.evaluate", { expression: BLOCKER_JS, returnByValue: true });
     return String(r.result?.value ?? "");
   } catch { return ""; }
-}
-
-async function markGroup(ctx: Ctx, tabId: number, title: string, icon: string) {
-  const tab = await getTab(ctx, tabId).catch(() => null);
-  if (!tab || tab.groupId < 0) return;
-  await call(ctx, "tabGroups.update", tab.groupId, { title }).catch(() => {});
-  await sleep(250);
-  await setGroupIcon(tab.title, icon);
 }
 
 function needsMessage(tabId: number) {
@@ -76,7 +83,7 @@ async function checkNeeds(ctx: Ctx, tabId: number): Promise<string | undefined> 
   const reason = await blockerOf(ctx, tabId);
   if (!reason) return;
   state.needs.set(tabId, { agent: ctx.agent, reason, since: Date.now() });
-  await markGroup(ctx, tabId, needsTitle(ctx.agent), "bell");
+  setLine(ctx, tabId, `Needs your ${reason.replace(/^an? /, "")}`);
   const note = `${agentLabel(ctx.agent)} needs you: the page asks for ${reason}.`;
   Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-bridge"`]);
   watchNeeds(ctx, tabId);
@@ -92,7 +99,7 @@ function watchNeeds(ctx: Ctx, tabId: number) {
     if (!tab) { state.needs.delete(tabId); return; }
     if (tab.status === "complete" && !(await blockerOf(ctx, tabId))) {
       state.needs.delete(tabId);
-      await markGroup(ctx, tabId, groupTitle(n.agent), "circlesInHexagon");
+      setLine(ctx, tabId, "Continuing");
       return;
     }
     setTimeout(tick, 1500);
@@ -129,7 +136,7 @@ export function onExtEvent(ev: any) {
     state.refs.delete(ev.tabId);
     if (ev.reason === "canceled_by_user") state.stopped = { at: Date.now() };
   }
-  if (ev.event === "tabRemoved") { state.attached.delete(ev.tabId); state.refs.delete(ev.tabId); state.work.delete(ev.tabId); }
+  if (ev.event === "tabRemoved") { state.attached.delete(ev.tabId); state.refs.delete(ev.tabId); state.work.delete(ev.tabId); state.lines.delete(ev.tabId); state.needs.delete(ev.tabId); state.refNames.delete(ev.tabId); }
 }
 
 async function waitLoaded(ctx: Ctx, tabId: number, timeoutMs = 15000) {
@@ -150,6 +157,7 @@ const CONTEXT = new Set(["heading", "alert", "dialog", "status"]);
 async function snapshot(ctx: Ctx, tabId: number, maxLines = 400) {
   const { nodes } = await cdp(ctx, tabId, "Accessibility.getFullAXTree");
   const refs = new Map<string, number>();
+  const names = new Map<string, string>();
   const lines: string[] = [];
   let n = 0;
   for (const node of nodes) {
@@ -159,6 +167,7 @@ async function snapshot(ctx: Ctx, tabId: number, maxLines = 400) {
     if (INTERACTIVE.has(role) && node.backendDOMNodeId) {
       const ref = `e${++n}`;
       refs.set(ref, node.backendDOMNodeId);
+      if (name) names.set(ref, name);
       const value = node.value?.value ? ` value=${JSON.stringify(String(node.value.value).slice(0, 80))}` : "";
       const props = (node.properties ?? []).filter((p: any) => ["checked", "disabled", "expanded", "selected"].includes(p.name) && p.value?.value)
         .map((p: any) => ` ${p.name}`).join("");
@@ -169,6 +178,7 @@ async function snapshot(ctx: Ctx, tabId: number, maxLines = 400) {
     if (lines.length >= maxLines) { lines.push(`… cut at ${maxLines} lines`); break; }
   }
   state.refs.set(tabId, refs);
+  state.refNames.set(tabId, names);
   const tab = await getTab(ctx, tabId);
   return `Tab ${tabId}: ${tab.title}\n${tab.url}\n\n${lines.join("\n") || "(no interactive elements)"}`;
 }
@@ -251,6 +261,7 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
   const rec = state.work.get(tabId);
   if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
   state.refs.delete(tabId);
+  state.lines.delete(tabId);
   if (!rec) return { tabId, restored: "nothing to restore" };
   state.work.delete(tabId);
   if (rec.mode === "hidden") {
@@ -376,7 +387,8 @@ export const TOOLS: Tool[] = [
   { name: "status", description: "Show whether Dia's extension and the AgentHost tweak are connected, and whether the user stopped agents.",
     input: {}, async run(ctx) {
       return { extension: ctx.ext.connected() ? ctx.ext.info() : "not connected", profiles: ctx.ext.connected() ? await ctx.ext.call("connections", null) : [], agentHost: await hostAvailable(),
-        stopped: state.stopped ? new Date(state.stopped.at).toISOString() : false, working: [...state.work.keys()] };
+        stopped: state.stopped ? new Date(state.stopped.at).toISOString() : false, working: [...state.work.keys()],
+        lines: Object.fromEntries([...state.lines].map(([id, l]) => [id, { agent: agentLabel(l.agent), line: l.text, needsYou: state.needs.has(id) }])) };
     } },
   { name: "tabs_list", description: "List open Dia tabs with id, title, url, group, and whether the user is looking at it.",
     input: { query: str("Only tabs whose title or url contains this text") }, async run(ctx, a) {
@@ -424,12 +436,13 @@ export const TOOLS: Tool[] = [
       const t = await getTab(ctx, tabId);
       return { tabId, index: t.index, groupId: t.groupId };
     } },
-  { name: "tab_close", description: "Close a tab that an agent opened or that sits in an agent group (\"… · working\"). It never closes the user's other tabs.",
+  { name: "tab_close", description: "Close a tab that an agent opened or that sits in an agent group (named after an agent, such as \"Claude\"). It never closes the user's other tabs.",
     input: { tabId: num("The tab to close") }, required: ["tabId"], async run(ctx, a) {
       const tabId = needTab(a);
       const tab = await getTab(ctx, tabId);
       const group = tab.groupId >= 0 ? await call(ctx, "tabGroups.get", tab.groupId).catch(() => null) : null;
-      const mine = state.work.get(tabId)?.mode === "opened" || / · working$/.test(group?.title ?? "");
+      const agentGroups = new Set([...state.agentGroups.values(), ...[...state.work.values()].map(w => w.agentGroup)]);
+      const mine = state.work.get(tabId)?.mode === "opened" || agentGroups.has(tab.groupId) || AGENT_NAMES.has(group?.title ?? "") || / · working$/.test(group?.title ?? "");
       if (!mine) throw new Error("This tab is the user's. tab_close only closes tabs that agents opened or that sit in an agent group.");
       if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
       state.work.delete(tabId);
@@ -448,8 +461,9 @@ export const TOOLS: Tool[] = [
       for (const id of ids) out.push(await finishWork(ctx, id, !!a.closeOpened));
       return out;
     } },
-  { name: "navigate", description: "Load a URL in a tab and wait for it.", input: { tabId: num("Tab"), url: str("URL") }, required: ["tabId", "url"], async run(ctx, a) {
+  { name: "navigate", description: "Load a URL in a tab and wait for it.", input: { tabId: num("Tab"), url: str("URL"), intent }, required: ["tabId", "url"], async run(ctx, a) {
       const tabId = needTab(a);
+      setLine(ctx, tabId, a.intent || `Opening ${hostOf(a.url)}`);
       await call(ctx, "tabs.update", tabId, { url: a.url });
       state.refs.delete(tabId);
       await sleep(300);
@@ -458,11 +472,17 @@ export const TOOLS: Tool[] = [
       return { tabId, title: t.title, url: t.url, ...(needsUser ? { needsUser } : {}) };
     } },
   { name: "snapshot", description: "Read a tab as a list of elements with refs like [e5]. Use the refs with click and type. Works on background tabs.",
-    input: { tabId: num("Tab") }, required: ["tabId"], run: (ctx, a) => snapshot(ctx, needTab(a)) },
+    input: { tabId: num("Tab"), intent }, required: ["tabId"], async run(ctx, a) {
+      const tabId = needTab(a);
+      const t = await getTab(ctx, tabId);
+      setLine(ctx, tabId, a.intent || `Reading ${hostOf(t.url)}`);
+      return snapshot(ctx, tabId);
+    } },
   { name: "click", description: "Click an element by ref from the latest snapshot. Trusted input, background tab, no real mouse.",
-    input: { tabId: num("Tab"), ref: str("Ref like e5"), double: bool("Double click") }, required: ["tabId", "ref"], async run(ctx, a) {
+    input: { tabId: num("Tab"), ref: str("Ref like e5"), double: bool("Double click"), intent }, required: ["tabId", "ref"], async run(ctx, a) {
       const tabId = needTab(a);
       refuseIfNeeds(tabId);
+      setLine(ctx, tabId, a.intent || `Clicking ${quoted(tabId, a.ref)}`);
       const p = await centerOf(ctx, tabId, refNode(tabId, a.ref));
       await mouseClick(ctx, tabId, p.x, p.y, a.double ? 2 : 1);
       await sleep(600);
@@ -470,10 +490,11 @@ export const TOOLS: Tool[] = [
       return needsUser ? { clicked: a.ref, needsUser } : `clicked ${a.ref}`;
     } },
   { name: "type", description: "Focus an element by ref and type text into it. Set clear to replace what is there. Set submit to press Enter after.",
-    input: { tabId: num("Tab"), ref: str("Ref like e5"), text: str("Text to type"), clear: bool("Replace the current value"), submit: bool("Press Enter after") },
+    input: { tabId: num("Tab"), ref: str("Ref like e5"), text: str("Text to type"), clear: bool("Replace the current value"), submit: bool("Press Enter after"), intent },
     required: ["tabId", "ref", "text"], async run(ctx, a) {
       const tabId = needTab(a);
       refuseIfNeeds(tabId);
+      setLine(ctx, tabId, a.intent || `Typing in ${quoted(tabId, a.ref)}`);
       const backendNodeId = refNode(tabId, a.ref);
       await cdp(ctx, tabId, "DOM.focus", { backendNodeId });
       const field = await cdp(ctx, tabId, "Runtime.evaluate", { returnByValue: true,

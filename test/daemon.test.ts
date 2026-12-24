@@ -130,6 +130,7 @@ test("type focuses the ref and inserts the text", async () => {
   expect(cdpLog.map(c => c.method)).toEqual(["DOM.focus", "Runtime.evaluate", "Input.insertText"]);
   expect(cdpLog[0].params.backendNodeId).toBe(41);
   expect(cdpLog[2].params.text).toBe("maria@northwind.test");
+  expect((await callTool("status")).lines[2].line).toBe('Typing in "Email"');
 });
 
 test("an agent cannot type into a password field", async () => {
@@ -150,13 +151,13 @@ test("a sign-in page marks the tab as needing the user, and it clears when the p
   pageAsks = "a password";
   const r = await callTool("navigate", { tabId, url: "https://app.test/login" }, "claude-code");
   expect(r.needsUser).toContain("The page asks for a password");
-  expect(groups.get(groupId).title).toBe("Claude · needs you");
+  expect(groups.get(groupId).title).toBe("Claude");
+  expect((await callTool("status")).lines[tabId]).toEqual({ agent: "Claude", line: "Needs your password", needsYou: true });
   await callTool("snapshot", { tabId }, "claude-code");
   await expect(callTool("click", { tabId, ref: "e2" }, "claude-code")).rejects.toThrow("call wait_for_user");
   pageAsks = "";
   expect(await callTool("wait_for_user", { tabId, timeoutSec: 10 }, "claude-code")).toBe("the user is done; continue");
-  await Bun.sleep(300);
-  expect(groups.get(groupId).title).toBe("Claude · working");
+  expect((await callTool("status")).lines[tabId].needsYou).toBe(false);
 });
 
 test("an unknown ref tells the agent to snapshot again", async () => {
@@ -168,7 +169,7 @@ test("tab_open makes a background tab in the agent's own group", async () => {
   const tab = tabs.find(t => t.id === r.tabId)!;
   expect(tab.active).toBe(false);
   expect(tab.autoDiscardable).toBe(false);
-  expect(groups.get(tab.groupId)).toMatchObject({ title: "Claude · working", color: "orange" });
+  expect(groups.get(tab.groupId)).toMatchObject({ title: "Claude", color: "orange" });
   expect(tabs.find(t => t.id === 1)!.active).toBe(true);
 });
 
@@ -176,7 +177,7 @@ test("work_on_tab wraps a loose tab, and finish puts it back", async () => {
   const before = { ...tabs.find(t => t.id === 2)! };
   const r = await callTool("work_on_tab", { tabId: 2 }, "codex");
   expect(r.mode).toBe("wrapped");
-  expect(groups.get(tabs.find(t => t.id === 2)!.groupId).title).toBe("Codex · working");
+  expect(groups.get(tabs.find(t => t.id === 2)!.groupId).title).toBe("Codex");
   await callTool("finish", { tabId: 2 }, "codex");
   const after = tabs.find(t => t.id === 2)!;
   expect({ groupId: after.groupId, index: after.index }).toEqual({ groupId: before.groupId, index: before.index });

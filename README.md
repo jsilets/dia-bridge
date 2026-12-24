@@ -52,7 +52,7 @@ codex mcp add dia-bridge -- bun /path/to/dia-bridge/server/mcp.ts
 gemini mcp add dia-bridge bun /path/to/dia-bridge/server/mcp.ts
 ```
 
-The agent's name comes from the MCP client. Set `DIA_BRIDGE_AGENT` to change it. Each agent gets its own group, for example "Claude · working".
+The agent's name comes from the MCP client. Set `DIA_BRIDGE_AGENT` to change it. Each agent gets its own group, named after the agent: "Claude", "Codex", "Gemini", "Cursor" or "GPT".
 
 Or use the CLI:
 
@@ -91,16 +91,31 @@ The dia-bridge logo in Dia's toolbar is a hexagon with three dots. It shows what
 
 The daemon sends the state to the extension, and the extension draws each frame.
 
+## The line under the tab title
+
+Every agent tab has one short line that says what the agent does there. Each action sets it:
+
+| Action | Line |
+|---|---|
+| `navigate` | Opening example.com |
+| `snapshot` | Reading example.com |
+| `click` | Clicking "Form Authentication" |
+| `type` | Typing in "Username" |
+| any action with `intent` | the agent's own words, such as "Checking the vendor portal" |
+| a step for the user | Needs your password |
+
+The agent can pass `intent` on `navigate`, `snapshot`, `click` and `type`. Without it, dia-bridge writes the line from the action, so the line never goes stale. `status` returns the lines. Dia shows them as the second line of the tab row once the native row states work in Dia (lab work in progress).
+
 ## Needs you
 
 dia-bridge decides when a tab needs the user. The agent does not have to remember to ask. After `navigate`, `click`, and `type` with `submit`, the bridge checks the page for a password field, a one-time code field, card fields, or a captcha. When it finds one:
 
-- The agent group turns into "<Agent> · needs you", and its icon changes to a bell.
+- The tab's line changes to "Needs your password" (or code, card details, captcha), and it stays until the step is done.
 - macOS shows a notification.
 - The action returns `needsUser`, and every later action on that tab fails with the same message. The message tells the agent to say in its chat what it needs, then to call `wait_for_user`.
 - `type` never types into a password, one-time code, or card field.
 
-The bridge checks the page again every 1.5 seconds. When the step is gone, it puts the group back to "<Agent> · working" with the dot ring icon, and `wait_for_user` returns.
+The bridge checks the page again every 1.5 seconds. When the step is gone, the line changes to "Continuing", and `wait_for_user` returns.
 
 ## No debug bar
 
@@ -130,7 +145,7 @@ How `open_in_space` works:
 
 1. `space_tabs` reads the scripting model. It gives each tab's Dia id, space and url. Titles come only when asked.
 2. With `diaTabId`, the agent gets your own tab. A loaded tab is used in place, by a unique url match. A sleeping tab in a space that your window does not show fails with "that tab is asleep". Dia loads a tab only when a window shows it.
-3. With `space` and `url`, the agent makes a new tab in its "· working" group. This works only in the space that your window shows. For another space it fails.
+3. With `space` and `url`, the agent makes a new tab in its own agent group. This works only in the space that your window shows. For another space it fails.
 4. With `background`, the page opens in the hidden agent window instead. That window is a real Dia window, kept at alpha 0, behind all windows, and deaf to the mouse. Pinned tabs and favorites show in it too, so an agent can load one there, and your click takes over the live page.
 
 The earlier "covered switch" showed the other space under a still picture of your window. It is off, because it is a screen trick and not a real load. The code stays behind `allowCoveredSwitch` for tests only.
