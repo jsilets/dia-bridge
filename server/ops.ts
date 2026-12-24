@@ -259,6 +259,9 @@ async function openInSpace(ctx: Ctx, a: any) {
     // Chromium's, so this match is by URL, and only a unique match counts.
     const loaded = (await call(ctx, "tabs.query", {})).filter((t: any) => !state.agentWindows.has(t.windowId) && noHash(t.url) === noHash(diaTab.url));
     if (loaded.length === 1) return { tabId: loaded[0].id, space: space.space, where: "your tab, already loaded", matchedBy: "url" };
+    // The covered space switch (a still picture over the user's window) is off: it fakes the UI.
+    // A sleeping tab waits for a direct way to load it in Dia.
+    if (!a.allowCoveredSwitch) throw new Error("that tab is asleep, and dia-bridge cannot load a sleeping tab in another space yet");
     // Otherwise Dia loads it when its window shows it: show it under a still picture, then go back.
     // The new Chromium tab is the one that was not there before, so this match is exact.
     const before = await allTabIds(ctx);
@@ -286,6 +289,7 @@ async function openInSpace(ctx: Ctx, a: any) {
     state.work.set(tab.id, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
     return tab;
   };
+  if (!space.shown && !a.allowCoveredSwitch) throw new Error(`dia-bridge cannot add a tab to ${a.space} while the user is in another space yet; use background, or wait until the user is in ${a.space}`);
   const tab = space.shown ? await make((await hostCall("shownwindow", { window: space.window })).chromeWindowId)
                           : await covered({ space: a.space }, space.windowNumber, make);
   const done = await waitLoaded(ctx, tab.id);
