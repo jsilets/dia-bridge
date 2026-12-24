@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>dia-bridge</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --ink: #1c1c1e; --soft: #6e6e73; --faint: #ececee; --row: #f4f4f6;
+    --btn: #1c1c1e; --btn-ink: #ffffff; --need: #2f6fed; --err: #c4352b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #242426; --ink: #f2f2f4; --soft: #a1a1a6; --faint: #343437; --row: #2e2e31;
+            --btn: #f2f2f4; --btn-ink: #1c1c1e; --need: #6b9bff; --err: #ff7a6e; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; width: 360px; background: var(--bg); color: var(--ink);
+         font: 13px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+  header { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; }
+  header img { width: 18px; height: 18px; border-radius: 4px; }
+  header h1 { margin: 0; font-size: 13px; font-weight: 600; flex: 1; }
+  header span { color: var(--soft); font-size: 12px; }
+  ul { list-style: none; margin: 0; padding: 0 6px 6px; }
+  li { display: grid; grid-template-columns: 16px 1fr auto; gap: 2px 10px; align-items: center;
+       padding: 8px; border-radius: 8px; }
+  li:hover { background: var(--row); }
+  li + li { margin-top: 1px; }
+  .fav { width: 16px; height: 16px; border-radius: 3px; grid-row: span 2; align-self: center; background: var(--faint); }
+  .letter { display: grid; place-items: center; font-size: 10px; font-weight: 600; color: var(--soft); }
+  .title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
+  .line { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--soft); font-size: 12px; grid-column: 2; }
+  .line b { color: var(--ink); font-weight: 500; margin-right: 4px; }
+  li.need .line { color: var(--need); font-style: italic; }
+  li.need .line::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+                          background: var(--need); margin-right: 6px; vertical-align: 1px; }
+  .acts { grid-row: 1 / span 2; grid-column: 3; display: flex; gap: 4px; }
+  button { font: inherit; font-size: 12px; font-weight: 500; border: 0; border-radius: 6px; padding: 4px 9px; cursor: default;
+           color: var(--ink); background: transparent; }
+  button:hover { background: var(--faint); }
+  button.take { background: var(--btn); color: var(--btn-ink); }
+  button.take:hover { opacity: .86; background: var(--btn); }
+  button:focus-visible { outline: 2px solid var(--need); outline-offset: 1px; }
+  button:disabled { opacity: .45; }
+  .err { grid-column: 2 / span 2; color: var(--err); font-size: 12px; }
+  .empty, .note { padding: 4px 14px 16px; color: var(--soft); }
+  .empty p { margin: 0; }
+  .empty p:first-child { color: var(--ink); }
+  .note { padding-top: 0; color: var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <img id="icon" src="icons/standby-32.png" alt="">
+  <h1>dia-bridge</h1>
+  <span id="state">Standby</span>
+</header>
+<div id="note" class="note" hidden></div>
+<ul id="tabs"></ul>
+<div id="empty" class="empty" hidden>
+  <p>No agent is using a tab.</p>
+  <p>Tabs show here while an agent works in them.</p>
+</div>
+<script src="popup.js"></script>
+</body>
+</html>

@@ -3,7 +3,7 @@
 // so web pages cannot drive it.
 // The file name carries the version (sw-<version>.js), and a new version needs a new file name.
 // Dia keeps running the script it registered for a URL, even after the extension's version changes.
-const VERSION = '1.2.3';
+const VERSION = '1.3.0';
 let ws;
 const events = [];
 
@@ -80,12 +80,34 @@ async function paint() {
 function setUi(next) { inUse = next?.mode === 'inuse'; return paint(); }
 paint();
 
+// ---------- the toolbar list ----------
+// popup.html asks the daemon for the agent tabs and sends "Take over" and "Stop" through this worker,
+// over the same socket. The daemon answers with {panel: rid, ok, res | err}.
+const panelWaits = new Map();
+let panelSeq = 0;
+function askDaemon(req) {
+  return new Promise(resolve => {
+    if (!ws || ws.readyState !== 1) return resolve({ ok: false, err: 'The dia-bridge daemon is not running.' });
+    const rid = ++panelSeq;
+    const timer = setTimeout(() => { panelWaits.delete(rid); resolve({ ok: false, err: 'The daemon did not answer.' }); }, 20000);
+    panelWaits.set(rid, r => { clearTimeout(timer); resolve(r); });
+    send({ event: 'panel', rid, op: req.op, tabId: req.tabId });
+  });
+}
+chrome.runtime.onMessage.addListener((req, sender, reply) => {
+  if (sender.id !== chrome.runtime.id || !req?.panel) return false;
+  askDaemon({ op: req.panel, tabId: req.tabId }).then(reply);
+  return true;
+});
+
 function connect() {
   if (ws && ws.readyState < 2) return;
   ws = new WebSocket('ws://127.0.0.1:8765/ws');
   ws.onopen = async () => send({ event: 'hello', ...(await H.hello()) });
   ws.onmessage = async e => {
-    const { id, cmd, arg } = JSON.parse(e.data);
+    const msg = JSON.parse(e.data);
+    if (msg.panel !== undefined) { const p = panelWaits.get(msg.panel); panelWaits.delete(msg.panel); p?.(msg); return; }
+    const { id, cmd, arg } = msg;
     try {
       if (!Object.hasOwn(H, cmd)) throw new Error(`unknown cmd ${cmd}`);
       send({ id, ok: true, res: await H[cmd](arg) });

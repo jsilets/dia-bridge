@@ -262,6 +262,16 @@ static void DPFocusScript(id obj) {
     @try { ((void (*)(id, SEL, id))objc_msgSend)(obj, @selector(focus:), nil); } @catch (NSException *e) {}
 }
 
+// Calls done once the scripting window's active tab is tabID, or after `tries` checks 0.2 s apart.
+// It reads a fresh scripting window each time: one scripting object keeps the values it had when it was made.
+static void DPWhenShown(NSString *windowID, NSString *tabID, int tries, void (^done)(BOOL, NSString *)) {
+    id sw = nil;
+    for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:windowID]) sw = x;
+    BOOL shown = [[[sw valueForKey:@"activeTab"] valueForKey:@"tabId"] isEqual:tabID];
+    if (shown || tries <= 0) { done(shown, [[sw valueForKey:@"activeProfile"] valueForKey:@"name"] ?: @""); return; }
+    DPAfter(0.2, ^{ DPWhenShown(windowID, tabID, tries - 1, done); });
+}
+
 // The scripting window, space and tab for a Dia tab id, in the user's windows only.
 static BOOL DPFindScriptTab(NSString *tabID, id *outWindow, id *outProfile, id *outTab) {
     NSWindow *agent = DPAgentWindow();
@@ -3220,6 +3230,18 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab: the content panes of a tab from TabQueryUtilities._tab: id, tabSessionID, title. It reads
     // only typed fields, never probes words as objects. {"ctl", "tab"}
     // The Dia tab id and content pane id for a Chromium tab id: {"chromeTabId"}. Read-only; works outside the lab.
+    // Take over: the user clicked "Take over" in the toolbar list, so the user's window shows the tab.
+    // Dia's scripting focus selects the tab by Dia id and shows its space. Only that click calls this.
+    if ([cmd isEqualToString:@"showtab"]) {
+        id sw = nil, p = nil, t = nil;
+        if (!DPFindScriptTab(req[@"tab"], &sw, &p, &t)) return reply(nil, @"no such tab in the user's window");
+        DPFocusScript(t);
+        // A switch of space takes Dia a moment: check every 0.2 s, for at most 2 s.
+        DPWhenShown([sw valueForKey:@"windowId"], req[@"tab"], 10, ^(BOOL shown, NSString *space) {
+            reply(@{ @"space": space, @"shown": @(shown) }, nil);
+        });
+        return;
+    }
     if ([cmd isEqualToString:@"diatab"]) {
         if (!DPIsDia163()) return reply(nil, @"diatab needs Dia 1.63");
         if (![req[@"chromeTabId"] isKindOfClass:NSNumber.class]) return reply(nil, @"chromeTabId is required");
