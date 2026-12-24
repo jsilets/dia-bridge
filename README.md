@@ -77,9 +77,24 @@ bun server/cli.ts click --tabId 123 --ref e5
 
 The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. If the repo sits under `~/Documents`, macOS can ask once for Documents access for `bun`.
 
-## Stop button
+## The toolbar logo
 
-Dia shows a debug bar while an agent works. Click **OK** on it to stop all agents. Agents stay stopped until you run `bun server/cli.ts resume`.
+The dia-bridge logo in Dia's toolbar is a hexagon with three dots. It shows what agents do:
+
+| State | Logo |
+|---|---|
+| No agent works | Grey and still. |
+| Agents work | Violet. The dots turn. The badge shows the number of agents when there is more than one. |
+| An agent needs you | Amber. It pulses and shows "!". |
+| Work ends | A green check for 2 seconds, then grey. |
+
+The daemon sends the state to the extension, and the extension draws each frame.
+
+## No debug bar
+
+The AgentHost tweak starts Dia with `--silent-debugger-extension-api`, so Dia shows no "started debugging this browser" bar. The logo and the agent groups show agent work instead. The tweak also adds `--enable-applescript-javascript`. Relaunch Dia once after `scripts/install-tweak` to apply both flags.
+
+Do not reload the extension with `chrome.runtime.reload()`. Dia then treats it as a plain unpacked extension and turns it off, because developer mode is off. Relaunch Dia to load new extension files.
 
 ## Test
 

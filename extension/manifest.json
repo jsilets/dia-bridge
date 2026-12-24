@@ -1,9 +1,31 @@
 {
   "manifest_version": 3,
   "name": "dia-bridge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lets local agents control Dia tabs and groups through the dia-bridge daemon on this Mac.",
-  "permissions": ["debugger", "tabs", "tabGroups", "alarms"],
-  "host_permissions": ["ws://127.0.0.1:8765/*"],
-  "background": { "service_worker": "sw.js" }
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "alarms"
+  ],
+  "host_permissions": [
+    "ws://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "sw.js"
+  },
+  "icons": {
+    "16": "icons/logo-16.png",
+    "32": "icons/logo-32.png",
+    "48": "icons/logo-48.png",
+    "128": "icons/logo-128.png"
+  },
+  "action": {
+    "default_title": "dia-bridge",
+    "default_icon": {
+      "16": "icons/logo-16.png",
+      "32": "icons/logo-32.png"
+    }
+  }
 }

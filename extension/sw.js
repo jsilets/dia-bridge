@@ -1,7 +1,7 @@
 // dia-bridge extension: runs tab, group, window and CDP commands for the local dia-bridge daemon.
 // It connects out to ws://127.0.0.1:8765/ws. The daemon accepts only chrome-extension:// origins,
 // so web pages cannot drive it.
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 let ws;
 const events = [];
 
@@ -29,7 +29,9 @@ const H = {
   },
   detach: tabId => chrome.debugger.detach({ tabId }).then(() => 'ok', () => 'ok'),
   cdp: ([tabId, method, params]) => chrome.debugger.sendCommand({ tabId }, method, params || {}),
-  reload: () => { setTimeout(() => chrome.runtime.reload(), 100); return 'reloading'; },
+  ui: s => { setUi(s); return 'ok'; },
+  // No `reload`: chrome.runtime.reload() turns this command-line extension into a plain unpacked one,
+  // and Dia then disables it, because developer mode is off. Relaunch Dia to load new files.
 };
 
 // The old test handlers, so scripts from the research keep working.
@@ -48,6 +50,49 @@ Object.assign(H, {
   updateTab: ([id, p]) => chrome.tabs.update(id, p),
   closeTab: id => chrome.tabs.remove(id),
 });
+
+// ---------- toolbar logo: the agent indicator ----------
+// The logo is a hexagon with three dots. idle: grey and still. working: violet, the dots orbit,
+// the badge counts agents. need: amber pulse with "!". done: a green check, then idle.
+const COLOR = { idle: '#8d8a96', working: '#8b7cff', need: '#ffb547', done: '#4cd68a' };
+let ui = { mode: 'idle', count: 0 }, frame = 0, timer = null;
+
+function drawLogo(size, mode, t) {
+  const c = new OffscreenCanvas(size, size), g = c.getContext('2d');
+  const k = size / 24, col = COLOR[mode];
+  g.scale(k, k);
+  const pulse = mode === 'need' ? 1 + 0.12 * Math.sin(t * 5.7) : 1;
+  g.translate(12, 12); g.scale(pulse, pulse); g.translate(-12, -12);
+  g.strokeStyle = col; g.fillStyle = col; g.lineWidth = 1.9; g.lineJoin = 'round';
+  g.beginPath(); [[12, 2.2], [20.5, 7.1], [20.5, 16.9], [12, 21.8], [3.5, 16.9], [3.5, 7.1]].forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y));
+  g.closePath(); g.stroke();
+  if (mode === 'done') {
+    g.lineWidth = 2.2; g.lineCap = 'round'; g.beginPath(); g.moveTo(8, 12.4); g.lineTo(10.6, 15); g.lineTo(16, 9.6); g.stroke();
+  } else {
+    const a0 = mode === 'working' ? t * 2.6 : -Math.PI / 2;
+    for (let i = 0; i < 3; i++) {
+      const a = a0 + i * 2 * Math.PI / 3;
+      g.beginPath(); g.arc(12 + 3.4 * Math.cos(a), 12 + 3.4 * Math.sin(a), 1.75, 0, 2 * Math.PI); g.fill();
+    }
+  }
+  return g.getImageData(0, 0, size, size);
+}
+function paint() {
+  const t = frame++ / 12;
+  chrome.action.setIcon({ imageData: { 16: drawLogo(16, ui.mode, t), 32: drawLogo(32, ui.mode, t) } }).catch(() => {});
+}
+function setUi(next) {
+  const prev = ui.mode; ui = { ...ui, ...next };
+  const badge = ui.mode === 'need' ? '!' : ui.mode === 'working' && ui.count > 1 ? String(ui.count) : '';
+  chrome.action.setBadgeText({ text: badge });
+  chrome.action.setBadgeBackgroundColor({ color: COLOR[ui.mode] });
+  chrome.action.setTitle({ title: ui.mode === 'idle' ? 'dia-bridge: no agents working' : ui.mode === 'need' ? 'dia-bridge: an agent needs you' : ui.mode === 'done' ? 'dia-bridge: done' : `dia-bridge: ${ui.count} agent${ui.count === 1 ? '' : 's'} working` });
+  clearInterval(timer); timer = null;
+  if (ui.mode === 'working' || ui.mode === 'need') timer = setInterval(paint, 1000 / 12);
+  if (ui.mode === 'done') setTimeout(() => ui.mode === 'done' && setUi({ mode: 'idle', count: 0 }), 2000);
+  paint();
+}
+setUi({ mode: 'idle' });
 
 function connect() {
   if (ws && ws.readyState < 2) return;
