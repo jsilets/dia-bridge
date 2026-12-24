@@ -1,3 +1,4 @@
+#include <dlfcn.h>
 // dia-bridge core: the AgentHost commands. AgentHost (tweak/AgentHost) loads this dylib at run
 // time, so a change here needs no Dia relaunch. Build and load it with scripts/build-core.
 #import "StdPatch/StdPatch.h"
@@ -17,7 +18,10 @@ typedef struct {
 
 static DPHostAPI DPAPI;
 
-id DPBrowserOfWindow(NSWindow *window);  // DiaPatches: the ArcBrowser behind a window's current space
+id DPBrowserOfWindow(NSWindow *window);
+id DPGroupingDelegate(id browser);    // DiaPatches: the browser's delegate, Dia's Objective-C bridge into its tab store
+NSArray *DPTrackedContents(id browser);
+long long DPSessionOf(id contents);  // DiaPatches: the ArcBrowser behind a window's current space
 
 // NSPopover show calls go through this hook. It is installed once per process; an old core stays
 // loaded after a reload, so the hook's code stays valid.
@@ -190,10 +194,31 @@ static void DPEnsureAgentWindow(void (^done)(NSWindow *w, NSString *err)) {
     });
 }
 
+// Dia runs with --enable-applescript-javascript so that dia-bridge can use Dia's own "execute".
+// That flag would let any app with Automation access run JavaScript in the user's tabs, so only
+// in-process calls (no Apple event) may execute. Outside callers get an error.
+static IMP DPOrigExecJS;
+static id DPExecJSGate(id self, SEL _cmd, NSScriptCommand *command) {
+    if (![command isKindOfClass:NSScriptCommand.class] || command.appleEvent) {
+        if ([command isKindOfClass:NSScriptCommand.class]) {
+            command.scriptErrorNumber = -10006;
+            command.scriptErrorString = @"dia-bridge blocks JavaScript from other apps.";
+        }
+        return nil;
+    }
+    return ((id (*)(id, SEL, id))DPOrigExecJS)(self, _cmd, command);
+}
+static void DPInstallExecGate(void) {
+    if (DPOrigExecJS) return;
+    Method m = class_getInstanceMethod(objc_getClass("DiaAppleScriptTab"), sel_registerName("executeJavascript:"));
+    if (m) DPOrigExecJS = method_setImplementation(m, (IMP)DPExecJSGate);
+}
+
 __attribute__((visibility("default"))) NSString *DPCoreInit(const DPHostAPI *api) {
     DPAPI = *api;
     DPInstallPopoverHook();
     DPInstallWindowHooks();
+    DPInstallExecGate();
     // A restored agent window: hide it now. Close it before Dia quits, so Dia does not restore it.
     NSWindow *agent = DPAgentWindow();
     if (agent && agent.alphaValue != 0) DPHide(agent);
@@ -231,6 +256,34 @@ static BOOL DPFindScriptTab(NSString *tabID, id *outWindow, id *outProfile, id *
 }
 
 static void DPRestoreFocus(NSWindow *window, NSResponder *responder);
+
+#pragma mark - Trace: which ArcBrowser calls make a tab's page
+
+static NSMutableArray *DPTraceLog;
+static IMP DPTraceOrig[8];
+static const char *DPTraceSels[] = { "createWebContents:", "takeOwnershipOfWebContents:", "canRestoreWebContentsWithSessionId:", "restoreWebContentsWithSessionId:", "restoreForeignTab:" };
+static void DPTraceNote(int i, id self, id arg, id result) {
+    if (!DPTraceLog) return;
+    NSArray *stack = [NSThread callStackReturnAddresses];
+    NSMutableArray *frames = [NSMutableArray array];
+    for (NSUInteger k = 1; k < MIN(stack.count, (NSUInteger)14); k++) {
+        Dl_info info; uintptr_t a = [stack[k] unsignedLongValue];
+        if (dladdr((void *)a, &info)) [frames addObject:[NSString stringWithFormat:@"%s+0x%lx %s", strrchr(info.dli_fname, '/') + 1, a - (uintptr_t)info.dli_fbase, info.dli_sname ?: ""]];
+    }
+    id sid = [self respondsToSelector:@selector(sessionId)] ? [[self valueForKey:@"sessionId"] valueForKey:@"identifier"] : nil;
+    [DPTraceLog addObject:@{ @"sel": @(DPTraceSels[i]), @"browser": sid ?: NSNull.null,
+                             @"argClass": arg ? NSStringFromClass([arg class]) : @"nil", @"arg": [arg description] ?: @"",
+                             @"result": result ? [NSString stringWithFormat:@"%@ %@", NSStringFromClass([result class]), result] : @"nil", @"stack": frames }];
+}
+#define DPTRACE(i) static id DPTrace##i(id self, SEL _cmd, id arg) { id r = ((id (*)(id, SEL, id))DPTraceOrig[i])(self, _cmd, arg); DPTraceNote(i, self, arg, r); return r; }
+DPTRACE(0) DPTRACE(1) DPTRACE(3) DPTRACE(4)
+static BOOL DPTrace2(id self, SEL _cmd, id arg) { BOOL r = ((BOOL (*)(id, SEL, id))DPTraceOrig[2])(self, _cmd, arg); DPTraceNote(2, self, arg, @(r)); return r; }
+static void DPTraceInstall(void) {
+    static BOOL done; if (done) return; done = YES;
+    IMP imps[] = { (IMP)DPTrace0, (IMP)DPTrace1, (IMP)DPTrace2, (IMP)DPTrace3, (IMP)DPTrace4 };
+    Class c = objc_getClass("ArcBrowser");
+    for (int i = 0; i < 5; i++) { Method m = class_getInstanceMethod(c, sel_registerName(DPTraceSels[i])); if (m) DPTraceOrig[i] = method_setImplementation(m, imps[i]); }
+}
 
 // A covered view change in the user's window, in two steps, so the daemon can act in between:
 // cover_show puts a still picture over the window and shows a space (or a tab); cover_restore
@@ -775,6 +828,17 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(out, nil);
     }
     // Diagnostic: how many views of each class the Dia windows hold. No titles, no page content.
+    // Diagnostic: runtime class names that contain a text.
+    if ([cmd isEqualToString:@"objclasses"]) {
+        unsigned n = 0;
+        Class *list = objc_copyClassList(&n);
+        NSMutableArray *out = [NSMutableArray array];
+        NSString *m = req[@"match"] ?: @"";
+        for (unsigned i = 0; i < n; i++) { NSString *name = @(class_getName(list[i])); if ([name containsString:m]) [out addObject:name]; }
+        free(list);
+        [out sortUsingSelector:@selector(compare:)];
+        return reply(out, nil);
+    }
     if ([cmd isEqualToString:@"classes"]) {
         NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
         __block void (^walk)(NSView *) = nil;
@@ -1004,6 +1068,159 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // user's space and tab again, and removes the picture. Hooks stop any raise or activation.
     if ([cmd isEqualToString:@"wake"]) return DPWake(req[@"tab"], req[@"image"], reply);
     if ([cmd isEqualToString:@"cover_show"]) return DPCoverShow(req, reply);
+    // Diagnostic: the content chain behind one on-screen row, by Dia tab id.
+    if ([cmd isEqualToString:@"tabchain"]) {
+        NSString *err = nil;
+        NSView *row = DPTabRowByID(req[@"tab"], &err);
+        if (!row) return reply(nil, err);
+        NSMutableArray *out = [NSMutableArray array];
+        NSMutableArray *cvs = [NSMutableArray array];
+        id views = DPSwiftValue(row, @"contentViews");
+        if ([views isKindOfClass:NSDictionary.class]) [cvs addObjectsFromArray:[views allValues]];
+        id co = DPSwiftValue(row, @"coalescedContentView"); if (co) [cvs addObject:co];
+        for (id cv in cvs) {
+            id ctrl = DPSwiftValue(DPSwiftValue(cv, @"viewModel"), @"delegate");
+            [out addObject:[NSString stringWithFormat:@"ctrl %@", ctrl ? NSStringFromClass([ctrl class]) : @"nil"]];
+            id panes = DPSwiftValue(ctrl, @"paneControllers");
+            NSArray *entries = [panes isKindOfClass:NSDictionary.class] ? [panes allValues] : ctrl ? @[ ctrl ] : @[];
+            for (id e in entries) {
+                id c = DPSwiftValue(e, @"controller") ?: e;
+                [out addObject:[NSString stringWithFormat:@" pane %@ liveItem=%@", NSStringFromClass([c class]), DPSwiftValue(c, @"liveItemController") ? NSStringFromClass([DPSwiftValue(c, @"liveItemController") class]) : @"nil"]];
+                for (NSString *k in @[ @"liveItemController", @"webContentController", @"contentController", @"pageController" ]) {
+                    id x = DPSwiftValue(c, k);
+                    if (!x) continue;
+                    [out addObject:[NSString stringWithFormat:@"  %@ = %@", k, NSStringFromClass([x class])]];
+                    for (NSString *k2 in @[ @"webContentController", @"controller", @"webContent", @"tabSessionID", @"webContentID", @"contentController" ]) {
+                        id y = DPSwiftValue(x, k2);
+                        if (y) [out addObject:[NSString stringWithFormat:@"   %@.%@ = %@ %@", k, k2, NSStringFromClass([y class]), [[y description] substringToIndex:MIN((NSUInteger)120, [y description].length)]]];
+                    }
+                }
+            }
+        }
+        return reply(out, nil);
+    }
+    // Diagnostic: walk Swift fields from a row's TabContentController and list the last object's fields.
+    if ([cmd isEqualToString:@"swiftpath"]) {
+        NSString *err = nil;
+        NSView *row = DPTabRowByID(req[@"tab"], &err);
+        if (!row) return reply(nil, err);
+        id co = DPSwiftValue(row, @"coalescedContentView");
+        id ctrl = DPSwiftValue(DPSwiftValue(co, @"viewModel"), @"delegate");
+        id panes = DPSwiftValue(ctrl, @"paneControllers");
+        id obj = nil;
+        for (id e in ([panes isKindOfClass:NSDictionary.class] ? [panes allValues] : @[])) obj = DPSwiftValue(e, @"controller") ?: e;
+        NSMutableArray *trail = [NSMutableArray array];
+        for (NSString *k in req[@"path"] ?: @[]) {
+            obj = DPSwiftValue(obj, k);
+            [trail addObject:[NSString stringWithFormat:@"%@: %@", k, obj ? NSStringFromClass([obj class]) : @"nil"]];
+            if (!obj) break;
+        }
+        NSString *fields = @"";
+        if (obj && [obj respondsToSelector:sel_registerName("_safeSwiftDebugPrintAllFields")]) {
+            id f = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("_safeSwiftDebugPrintAllFields"));
+            fields = [f description] ?: @"";
+        }
+        unsigned n = 0; NSMutableArray *ivars = [NSMutableArray array];
+        for (Class c = [obj class]; c && c != NSObject.class; c = class_getSuperclass(c)) {
+            Ivar *iv = class_copyIvarList(c, &n);
+            for (unsigned i = 0; i < n; i++) [ivars addObject:@(ivar_getName(iv[i]))];
+            free(iv);
+            if ([NSStringFromClass(c) hasPrefix:@"_Tt"]) break;
+        }
+        return reply(@{ @"trail": trail, @"class": obj ? NSStringFromClass([obj class]) : @"nil", @"ivars": ivars, @"fields": fields }, nil);
+    }
+    // Experiment: run Dia's own scripting "execute" on a tab of the user's window, in-process.
+    if ([cmd isEqualToString:@"scriptexec"]) {
+        id sw = nil, p = nil, t = nil;
+        if (!DPFindScriptTab(req[@"tab"], &sw, &p, &t)) return reply(nil, @"no such tab");
+        NSWindow *w = DPWindowWithID([sw valueForKey:@"windowId"]);
+        id browser = w ? DPBrowserOfWindow(w) : nil;
+        NSNumber *allowed = [browser respondsToSelector:sel_registerName("isJavaScriptFromAppleEventsAllowed")] ? @(((BOOL (*)(id, SEL))objc_msgSend)(browser, sel_registerName("isJavaScriptFromAppleEventsAllowed"))) : nil;
+        NSScriptCommand *c = [[NSScriptCommand alloc] init];
+        c.arguments = @{ @"javascript": req[@"js"] ?: @"document.title" };
+        id result = nil; NSString *exc = nil;
+        DPAgentAction = YES;
+        @try { result = ((id (*)(id, SEL, id))objc_msgSend)(t, sel_registerName("executeJavascript:"), c); }
+        @catch (NSException *e) { exc = e.reason ?: e.name; }
+        DPAfter(1.0, ^{
+            DPAgentAction = NO;
+            reply(@{ @"allowedOnShownBrowser": allowed ?: NSNull.null, @"result": result ? [result description] : @"nil",
+                     @"exception": exc ?: @"", @"errorNumber": @(c.scriptErrorNumber), @"errorString": c.scriptErrorString ?: @"" }, nil);
+        });
+        return;
+    }
+    // Experiment: which NSProcessInfo or NSUserDefaults reads happen during a scripting execute.
+    if ([cmd isEqualToString:@"argtrace"]) {
+        static IMP origArgs; static NSMutableArray *seen; static BOOL on;
+        if (!origArgs) {
+            Method m = class_getInstanceMethod(NSProcessInfo.class, @selector(arguments));
+            origArgs = method_setImplementation(m, imp_implementationWithBlock(^NSArray *(NSProcessInfo *pi) {
+                NSArray *a = ((NSArray *(*)(id, SEL))origArgs)(pi, @selector(arguments));
+                if (on) [seen addObject:@"NSProcessInfo.arguments"];
+                return a;
+            }));
+        }
+        seen = [NSMutableArray array]; on = YES;
+        id sw = nil, p = nil, t = nil;
+        if (!DPFindScriptTab(req[@"tab"], &sw, &p, &t)) { on = NO; return reply(nil, @"no such tab"); }
+        NSScriptCommand *c = [[NSScriptCommand alloc] init];
+        c.arguments = @{ @"javascript": @"1" };
+        @try { ((id (*)(id, SEL, id))objc_msgSend)(t, sel_registerName("executeJavascript:"), c); } @catch (NSException *e) {}
+        on = NO;
+        return reply(@{ @"reads": seen, @"error": c.scriptErrorString ?: @"" }, nil);
+    }
+    // Diagnostic: where a method's code sits in its image, for static disassembly.
+    if ([cmd isEqualToString:@"impaddr"]) {
+        Method m = class_getInstanceMethod(objc_getClass([req[@"class"] UTF8String]), sel_registerName([req[@"sel"] UTF8String]));
+        if (!m) return reply(nil, @"no such method");
+        Dl_info info; IMP imp = method_getImplementation(m);
+        if (!dladdr((void *)imp, &info)) return reply(nil, @"dladdr failed");
+        return reply(@{ @"image": @(info.dli_fname), @"offset": [NSString stringWithFormat:@"0x%lx", (uintptr_t)imp - (uintptr_t)info.dli_fbase] }, nil);
+    }
+    // Diagnostic: the tab-store delegate of the user's shown browser and its selectors.
+    if ([cmd isEqualToString:@"delegateinfo"]) {
+        NSWindow *w = nil;
+        NSWindow *agent = DPAgentWindow();
+        for (NSWindow *x in NSApp.windows) if (x != agent && x.isVisible && x.identifier.length == 36) w = x;
+        id browser = DPBrowserOfWindow(w);
+        id d = DPGroupingDelegate(browser);
+        NSMutableArray *out = [NSMutableArray array];
+        for (Class c = [d class]; c && c != NSObject.class; c = class_getSuperclass(c)) {
+            unsigned n = 0; Method *ms = class_copyMethodList(c, &n);
+            for (unsigned i = 0; i < n; i++) { NSString *m = NSStringFromSelector(method_getName(ms[i])); if ([m hasPrefix:@"browser"]) [out addObject:m]; }
+            free(ms);
+        }
+        return reply(@{ @"delegateClass": d ? NSStringFromClass([d class]) : @"nil", @"tracked": @(DPTrackedContents(browser).count), @"selectors": out }, nil);
+    }
+    // Experiment: restore one session id in the user's shown browser.
+    if ([cmd isEqualToString:@"restoreone"]) {
+        NSWindow *agent = DPAgentWindow(), *w = nil;
+        for (NSWindow *x in NSApp.windows) if (x != agent && x.isVisible && x.identifier.length == 36) w = x;
+        id b = DPBrowserOfWindow(w);
+        id sid = ((id (*)(id, SEL, int))objc_msgSend)([objc_getClass("ArcSessionID") alloc], sel_registerName("initWithID:"), [req[@"id"] intValue]);
+        id r = nil; NSString *exc = nil;
+        DPAgentAction = YES;
+        @try { r = ((id (*)(id, SEL, id))objc_msgSend)(b, sel_registerName("restoreWebContentsWithSessionId:"), sid); } @catch (NSException *e) { exc = e.reason; }
+        DPAfter(1.0, ^{ DPAgentAction = NO;
+            reply(@{ @"result": r ? [NSString stringWithFormat:@"%@ session=%@ url=%@", NSStringFromClass([r class]), [[r valueForKey:@"sessionId"] valueForKey:@"identifier"], [r respondsToSelector:@selector(url)] ? [r valueForKey:@"url"] : @""] : @"nil", @"exception": exc ?: @"" }, nil); });
+        return;
+    }
+    if ([cmd isEqualToString:@"trace_start"]) { DPTraceInstall(); DPTraceLog = [NSMutableArray array]; return reply(@{ @"tracing": @YES }, nil); }
+    if ([cmd isEqualToString:@"trace_read"]) { NSArray *log = DPTraceLog ?: @[]; if ([req[@"stop"] boolValue]) DPTraceLog = nil; return reply(log, nil); }
+    // Shows a tab in the agent window, by Dia tab id. Hooks stop any raise.
+    if ([cmd isEqualToString:@"agentselect"]) {
+        NSWindow *agent = DPAgentWindow();
+        id target = nil;
+        for (id sw in [NSApp valueForKey:@"appleScriptWindows"]) {
+            if (![agent.identifier isEqual:[sw valueForKey:@"windowId"]]) continue;
+            for (id p in [sw valueForKey:@"appleScriptProfiles"]) for (id t in [p valueForKey:@"appleScriptTabs"]) if ([[t valueForKey:@"tabId"] isEqual:req[@"tab"]]) target = t;
+        }
+        if (!target) return reply(nil, @"no such tab in the agent window");
+        DPAgentAction = YES;
+        DPFocusScript(target);
+        DPAfter(0.8, ^{ DPAgentAction = NO; if (agent.alphaValue != 0) DPHide(agent); reply(@{ @"selected": @YES }, nil); });
+        return;
+    }
     // The Chromium window id of the space a user window shows now.
     if ([cmd isEqualToString:@"shownwindow"]) {
         NSWindow *w = DPWindowWithID(req[@"window"]);
