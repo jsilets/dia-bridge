@@ -80,18 +80,16 @@ bun server/cli.ts click --tabId 123 --ref e5
 
 The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. If the repo sits under `~/Documents`, macOS can ask once for Documents access for `bun`.
 
-## The toolbar logo
+## The toolbar icon
 
-The dia-bridge logo in Dia's toolbar is a hexagon with three dots. It shows what agents do:
+The dia-bridge icon in Dia's toolbar has two states:
 
-| State | Logo |
+| State | Icon |
 |---|---|
-| No agent works | Grey and still. |
-| Agents work | Violet. The dots turn. The badge shows the number of agents when there is more than one. |
-| An agent needs you | Amber. It pulses and shows "!". |
-| Work ends | A green check for 2 seconds, then grey. |
+| Standby: no agent holds a tab | Dia's app icon with Dia's agent hand, in grey. |
+| In use: at least one agent holds a tab | The same icon in color. |
 
-The daemon sends the state to the extension, and the extension draws each frame.
+The icon shows no count, no animation and no badge. Each agent tab row shows what its agent does. The daemon sends the state to the extension when it changes. The icon uses Dia's own image assets. Dia shows pinned extension icons only on web pages, not on the home page.
 
 ## Agent marks on agent groups
 
@@ -156,7 +154,7 @@ The bridge checks the page again every 1.5 seconds. When the step is gone, the l
 
 ## No debug bar
 
-The AgentHost tweak starts Dia with `--silent-debugger-extension-api`, so Dia shows no "started debugging this browser" bar. The logo and the agent groups show agent work instead. The tweak also adds `--enable-applescript-javascript`. Relaunch Dia once after `scripts/install-tweak` to apply both flags.
+The AgentHost tweak starts Dia with `--silent-debugger-extension-api`, so Dia shows no "started debugging this browser" bar. The toolbar icon, the agent groups and the tab rows show agent work instead. The tweak also adds `--enable-applescript-javascript`. Relaunch Dia once after `scripts/install-tweak` to apply both flags.
 
 Do not reload the extension with `chrome.runtime.reload()`. Dia then treats it as a plain unpacked extension and turns it off, because developer mode is off. Relaunch Dia to load new extension files.
 

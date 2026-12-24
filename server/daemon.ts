@@ -140,8 +140,6 @@ const ext: Ext = {
     if (cmd === "connections") return connectionReport();
     // Debug: send one call to one connection, by its place in the connection list.
     if (cmd === "callOn") { const [i, path, args] = arg as [number, string, unknown[]]; const c = [...conns][i]; return c ? send(c, "call", [path, args], timeoutMs) : Promise.reject(new Error("no such connection")); }
-    // Debug: every connection of the newest extension shows one candidate icon set.
-    if (cmd === "iconSetAll") return Promise.all(newest().map(c => send(c, "iconSet", arg, timeoutMs)));
     return route(cmd, arg, timeoutMs);
   },
 };
@@ -210,24 +208,21 @@ setInterval(async () => {
 // ---------- toolbar logo ----------
 // Every extension connection draws the logo from this state: idle, working (with an agent count),
 // need (a handoff waits for the user) or done (work just ended; the extension shows it for 2 s).
-let ui = { mode: "idle", count: 0 };
-function uiState(prev: string) {
-  const agents = new Set([...state.work.values()].map(w => w.agent));
-  const need = [...state.handoffs.values()].some(h => !h.done) || state.needs.size > 0;
-  if (need) return { mode: "need", count: agents.size };
-  if (agents.size && !state.stopped) return { mode: "working", count: agents.size };
-  return { mode: prev === "working" || prev === "need" ? "done" : "idle", count: 0 };
+// The toolbar icon has two states: "inuse" while any agent holds a tab (also while it waits for the
+// user), otherwise "standby". Each tab row shows the detail. The daemon sends the state when it changes.
+let ui = { mode: "standby" };
+function uiState() {
+  return { mode: state.work.size > 0 && !state.stopped ? "inuse" : "standby" };
 }
 function sendUi(c: Conn) {
   if (c.version.startsWith("0") || c.version === "1.0.0") return;
   send(c, "ui", ui, 3000).catch(() => {});
 }
 setInterval(() => {
-  const next = uiState(ui.mode);
-  if (next.mode === ui.mode && next.count === ui.count) return;
+  const next = uiState();
+  if (next.mode === ui.mode) return;
   ui = next;
   for (const c of conns) sendUi(c);
-  if (ui.mode === "done") ui = { mode: "idle", count: 0 }; // the extension times the check itself
 }, 300);
 
 // ---------- client socket ----------

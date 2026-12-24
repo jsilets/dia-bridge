@@ -3,7 +3,7 @@
 // so web pages cannot drive it.
 // The file name carries the version (sw-<version>.js), and a new version needs a new file name.
 // Dia keeps running the script it registered for a URL, even after the extension's version changes.
-const VERSION = '1.2.0';
+const VERSION = '1.2.3';
 let ws;
 const events = [];
 
@@ -31,9 +31,7 @@ const H = {
   },
   detach: tabId => chrome.debugger.detach({ tabId }).then(() => 'ok', () => 'ok'),
   cdp: ([tabId, method, params]) => chrome.debugger.sendCommand({ tabId }, method, params || {}),
-  ui: s => { setUi(s); return 'ok'; },
-  // Shows one of the candidate icon sets in icons/options/, so each can be seen in the real toolbar.
-  iconSet: name => { if (!/^m[1-4]$/.test(name)) throw new Error('unknown icon set'); iconSet = name; paint(); return 'ok'; },
+  ui: async s => { await setUi(s); return { inUse, painted }; },
   // No `reload`: chrome.runtime.reload() turns this command-line extension into a plain unpacked one,
   // and Dia then disables it, because developer mode is off. Relaunch Dia to load new files.
 };
@@ -58,16 +56,28 @@ Object.assign(H, {
 // ---------- toolbar icon: standby or in use ----------
 // Two states only. Standby: no agent holds a tab. In use: at least one agent holds a tab. Each tab row
 // shows what its agent does, so the icon shows no count, no animation and no badge.
-// The icon is Dia's own mark and Dia's agent hand. Candidate sets sit in icons/options/ (m1 to m4).
-let iconSet = 'm2', inUse = false;
-function paint() {
+// The icon is Dia's own app icon with Dia's agent hand. Standby is the same picture in grey.
+let inUse = false, painted = '';
+// The icon goes to Dia as image data, not as a file path: Dia kept showing an old picture for a path
+// (measured: the standby path showed the in-use picture). Each image is read once per state.
+const images = {};
+async function imageFor(st) {
+  if (!images[st]) images[st] = Promise.all([16, 32].map(async z => {
+    const blob = await (await fetch(chrome.runtime.getURL(`icons/${st}-${z}.png`))).blob();
+    const bmp = await createImageBitmap(blob), c = new OffscreenCanvas(z, z), g = c.getContext('2d');
+    g.drawImage(bmp, 0, 0, z, z);
+    return [z, g.getImageData(0, 0, z, z)];
+  })).then(Object.fromEntries);
+  return images[st];
+}
+async function paint() {
   const st = inUse ? 'inuse' : 'standby';
-  chrome.action.setIcon({ path: { 16: `icons/options/${iconSet}-${st}-16.png`, 32: `icons/options/${iconSet}-${st}-32.png` } }).catch(() => {});
+  try { await chrome.action.setIcon({ imageData: await imageFor(st) }); painted = st; } catch (e) { painted = `error: ${e?.message || e}`; }
   chrome.action.setBadgeText({ text: '' });
   chrome.action.setTitle({ title: inUse ? 'dia-bridge: in use' : 'dia-bridge: standby' });
 }
-// The daemon sends {mode, count}; any mode but idle means an agent holds a tab.
-function setUi(next) { inUse = !!next && next.mode !== 'idle'; paint(); }
+// The daemon sends {mode: "inuse" | "standby"} when it changes, and once at connect.
+function setUi(next) { inUse = next?.mode === 'inuse'; return paint(); }
 paint();
 
 function connect() {
