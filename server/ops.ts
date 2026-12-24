@@ -2,7 +2,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { hostAvailable, hostCall } from "./agenthost";
-import { EXT_PORT, SHOTS } from "./paths";
+import { EXT_PORT, SHOTS, SUPPORT } from "./paths";
 
 export type Ext = { call(cmd: string, arg?: unknown, timeoutMs?: number): Promise<any>; connected(): boolean; info(): any };
 export type Ctx = { ext: Ext; agent: string };
@@ -225,26 +225,71 @@ async function agentWindowFor(space: string): Promise<number> {
   return r.chromeWindowId;
 }
 
-async function openInSpace(ctx: Ctx, a: any) {
-  let space: string | undefined = a.space, url: string | undefined = a.url, diaTab: any;
-  if (a.diaTabId) {
-    for (const s of await spaceTabs()) for (const t of s.tabs) if (t.id === a.diaTabId) { diaTab = t; space = s.space; }
-    if (!diaTab) throw new Error(`no Dia tab with id ${a.diaTabId} (get ids from space_tabs)`);
-    url = diaTab.url;
-    // A tab that Chromium has loaded can be used in place, also in a space the user is not looking at.
-    // Dia gives no direct link from its tab id to Chromium's, so the match is by URL, and only a unique match counts.
-    const loaded = (await call(ctx, "tabs.query", {})).filter((t: any) => !state.agentWindows.has(t.windowId) && noHash(t.url) === noHash(url!));
-    if (loaded.length === 1) return { tabId: loaded[0].id, space, where: "loaded in the user's window", matchedBy: "url" };
+// A still picture of the user's window, for the core to show while it changes the window's view.
+// No picture when macOS cannot capture the window: then it is not on screen, and the core checks that.
+function stillOf(windowNumber: number): string | undefined {
+  const path = join(SUPPORT, "still.png");
+  const r = Bun.spawnSync(["/usr/sbin/screencapture", "-x", "-o", "-l", String(windowNumber), path]);
+  return r.exitCode === 0 ? path : undefined;
+}
+
+async function allTabIds(ctx: Ctx): Promise<Set<number>> {
+  return new Set((await call(ctx, "tabs.query", {})).map((t: any) => t.id));
+}
+
+// Runs fn while the user's window shows another space (or tab) under a still picture of itself.
+async function covered<T>(target: { space?: string; tab?: string }, windowNumber: number, fn: (chromeWindowId: number) => Promise<T>): Promise<T> {
+  const image = stillOf(windowNumber);
+  const shown = await hostCall("cover_show", { ...target, ...(image ? { image } : {}) }, 10000);
+  try { return await fn(shown.chromeWindowId); }
+  finally {
+    const back = await hostCall("cover_restore", {}, 10000);
+    if (back.userSpace !== back.userSpaceBefore || back.userTab !== back.userTabBefore)
+      throw new Error(`the user's window did not go back to its space and tab (${JSON.stringify(back)})`);
   }
-  if (!space || !url) throw new Error("give diaTabId, or space and url");
-  const windowId = await agentWindowFor(space);
-  const reuse = (await call(ctx, "tabs.query", { windowId })).find((t: any) => noHash(t.url) === noHash(url!) && state.work.get(t.id)?.mode === "hidden");
-  if (reuse) return { tabId: reuse.id, space, where: "hidden agent window" };
-  const tab = await call(ctx, "tabs.create", { windowId, url, active: true });
-  await call(ctx, "tabs.update", tab.id, { autoDiscardable: false });
-  state.work.set(tab.id, { agent: ctx.agent, mode: "hidden", originalGroup: -1, index: tab.index, windowId, agentGroup: -1 });
+}
+
+async function openInSpace(ctx: Ctx, a: any) {
+  const spaces = await spaceTabs();
+  if (a.diaTabId) {
+    let space: any, diaTab: any;
+    for (const s of spaces) for (const t of s.tabs) if (t.id === a.diaTabId) { diaTab = t; space = s; }
+    if (!diaTab) throw new Error(`no Dia tab with id ${a.diaTabId} (get ids from space_tabs)`);
+    // A tab that Chromium has loaded is used in place. Dia gives no link from its tab id to
+    // Chromium's, so this match is by URL, and only a unique match counts.
+    const loaded = (await call(ctx, "tabs.query", {})).filter((t: any) => !state.agentWindows.has(t.windowId) && noHash(t.url) === noHash(diaTab.url));
+    if (loaded.length === 1) return { tabId: loaded[0].id, space: space.space, where: "your tab, already loaded", matchedBy: "url" };
+    // Otherwise Dia loads it when its window shows it: show it under a still picture, then go back.
+    // The new Chromium tab is the one that was not there before, so this match is exact.
+    const before = await allTabIds(ctx);
+    await covered({ tab: a.diaTabId }, space.windowNumber, async () => sleep(300));
+    const fresh = (await call(ctx, "tabs.query", {})).filter((t: any) => !before.has(t.id));
+    if (fresh.length !== 1) throw new Error(`Dia loaded ${fresh.length} new tabs for that id; expected 1`);
+    return { tabId: fresh[0].id, space: space.space, where: "your tab, loaded in place" };
+  }
+  if (!a.space || !a.url) throw new Error("give diaTabId, or space and url");
+  if (a.background) {
+    const windowId = await agentWindowFor(a.space);
+    const tab = await call(ctx, "tabs.create", { windowId, url: a.url, active: true });
+    await call(ctx, "tabs.update", tab.id, { autoDiscardable: false });
+    state.work.set(tab.id, { agent: ctx.agent, mode: "hidden", originalGroup: -1, index: tab.index, windowId, agentGroup: -1 });
+    const done = await waitLoaded(ctx, tab.id);
+    return { tabId: tab.id, space: a.space, where: "hidden agent window", url: done.url };
+  }
+  const space = spaces.find((s: any) => s.space === a.space);
+  if (!space) throw new Error(`no space named ${a.space}`);
+  // A new tab joins the space its window shows, so show that space for a moment, under the picture.
+  const make = async (windowId: number) => {
+    const tab = await call(ctx, "tabs.create", { windowId, url: a.url, active: false });
+    await call(ctx, "tabs.update", tab.id, { autoDiscardable: false });
+    const g = await agentGroupFor(ctx, tab.id, tab.windowId);
+    state.work.set(tab.id, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
+    return tab;
+  };
+  const tab = space.shown ? await make((await hostCall("shownwindow", { window: space.window })).chromeWindowId)
+                          : await covered({ space: a.space }, space.windowNumber, make);
   const done = await waitLoaded(ctx, tab.id);
-  return { tabId: tab.id, space, where: "hidden agent window", url: done.url };
+  return { tabId: tab.id, space: a.space, where: "new tab in the agent's group", url: done.url };
 }
 
 // ---------- the tools ----------
@@ -289,8 +334,8 @@ export const TOOLS: Tool[] = [
           .map((t: any) => ({ diaTabId: t.id, url: t.url, pinned: t.pinned, favorite: t.favorite, ...(a.titles ? { title: t.title } : {}) })) }))
         .filter((s: any) => !q || s.tabs.length);
     } },
-  { name: "open_in_space", description: "Get a tabId for a Dia tab in any space, without switching the user's space or bringing Dia forward. Give diaTabId from space_tabs, or space and url for a new page. A loaded tab is used in place. Otherwise the page opens in a hidden agent window in that space, with the same logins. finish closes hidden tabs.",
-    input: { diaTabId: str("Dia tab id from space_tabs"), space: str("Space name, such as GridLink"), url: str("URL to open in that space") },
+  { name: "open_in_space", description: "Get a tabId for a Dia tab in any space, without switching the user's space or bringing Dia forward. diaTabId (from space_tabs): the user's own tab, loaded in place. space and url: a new tab in that space, in the agent's group, where the user can see it. Add background for the hidden agent window instead.",
+    input: { diaTabId: str("Dia tab id from space_tabs"), space: str("Space name, such as GridLink"), url: str("URL to open in that space"), background: bool("Open the URL in the hidden agent window, not in the space's sidebar") },
     run: (ctx, a) => openInSpace(ctx, a) },
   { name: "debug_call_on", description: "Debug only: run one tabs/tabGroups/windows API call on one extension connection, by index from status.profiles.",
     input: { index: num("Connection index"), path: str("API path such as tabs.create"), args: { type: "array", description: "Arguments" } }, required: ["index", "path"],

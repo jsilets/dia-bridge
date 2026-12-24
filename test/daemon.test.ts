@@ -41,8 +41,10 @@ function tabsCall(path: string, args: any[]): any {
   throw new Error(`fake: ${path}`);
 }
 
+let bigText: string | undefined;
 function cdpCall(tabId: number, method: string, params: any) {
   cdpLog.push({ tabId, method, params });
+  if (bigText && method === "Runtime.evaluate") return { result: { value: bigText } };
   if (method === "Accessibility.getFullAXTree") return { nodes: [
     { role: { value: "heading" }, name: { value: "Vendor signup" } },
     { role: { value: "textbox" }, name: { value: "Email" }, backendDOMNodeId: 41 },
@@ -63,7 +65,10 @@ beforeAll(async () => {
     const path = cmd === "call" ? arg[0] : cmd;
     emptyCalls.push(path);
     const empty: Record<string, any> = { "tabs.query": [], "tabGroups.query": [], "windows.getAll": [] };
-    if (path in empty) emptyProfile.send(JSON.stringify({ id, ok: true, res: empty[path] }));
+    // Dia answers tabs.get for a tab of another profile too. Its window is not in this profile.
+    const leaked = path === "tabs.get" ? tabs.find(t => t.id === arg[1][0]) : undefined;
+    if (leaked) emptyProfile.send(JSON.stringify({ id, ok: true, res: leaked }));
+    else if (path in empty) emptyProfile.send(JSON.stringify({ id, ok: true, res: empty[path] }));
     else emptyProfile.send(JSON.stringify({ id, ok: false, err: `No tab with id: ${JSON.stringify(arg?.[1]?.[0] ?? arg)}.` }));
   };
   await new Promise(r => (emptyProfile.onopen = r));
@@ -179,4 +184,20 @@ test("with two Dia profiles, tab calls go to the profile that has the tab", asyn
   emptyCalls.length = 0;
   await callTool("navigate", { tabId: 2, url: "https://form.test/again" });
   expect(emptyCalls.filter(c => c === "tabs.update" || c === "cdp" || c === "attach")).toEqual([]);
+});
+
+test("a tab that another profile also answers for goes to the profile whose window holds it", async () => {
+  tabs.push({ id: 50, title: "Other space", url: "https://space.test/", groupId: -1, index: tabs.length, windowId: 9, active: false, status: "complete" });
+  emptyCalls.length = 0;
+  expect(await callTool("snapshot", { tabId: 50 })).toContain("[e2]");
+  expect(emptyCalls.filter(c => c === "cdp" || c === "attach")).toEqual([]);
+});
+
+test("a large reply reaches the caller whole", async () => {
+  const big = "x".repeat(300_000);
+  cdpLog.length = 0;
+  bigText = big;
+  const text = await callTool("read_text", { tabId: 2, max: 400_000 });
+  bigText = undefined;
+  expect(text.length).toBe(big.length);
 });

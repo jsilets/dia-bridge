@@ -5,7 +5,7 @@
 #import <objc/message.h>
 #include <os/log.h>
 
-static NSString *const DPCoreVersionString = @"0.7.0";
+static NSString *const DPCoreVersionString = @"0.8.0";
 
 typedef void (^DPReplyBlock)(id res, NSString *err);
 
@@ -205,6 +205,188 @@ __attribute__((visibility("default"))) NSString *DPCoreInit(const DPHostAPI *api
     return DPCoreVersionString;
 }
 
+static NSWindow *DPWindowWithID(NSString *ident) {
+    for (NSWindow *w in NSApp.windows) if ([w.identifier isEqual:ident]) return w;
+    return nil;
+}
+
+static void DPAfter(double seconds, dispatch_block_t block) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), block);
+}
+
+static void DPFocusScript(id obj) {
+    @try { ((void (*)(id, SEL, id))objc_msgSend)(obj, @selector(focus:), nil); } @catch (NSException *e) {}
+}
+
+// The scripting window, space and tab for a Dia tab id, in the user's windows only.
+static BOOL DPFindScriptTab(NSString *tabID, id *outWindow, id *outProfile, id *outTab) {
+    NSWindow *agent = DPAgentWindow();
+    for (id sw in [NSApp valueForKey:@"appleScriptWindows"]) {
+        if (agent && [agent.identifier isEqual:[sw valueForKey:@"windowId"]]) continue;
+        for (id p in [sw valueForKey:@"appleScriptProfiles"])
+            for (id t in [p valueForKey:@"appleScriptTabs"])
+                if ([[t valueForKey:@"tabId"] isEqual:tabID]) { *outWindow = sw; *outProfile = p; *outTab = t; return YES; }
+    }
+    return NO;
+}
+
+static void DPRestoreFocus(NSWindow *window, NSResponder *responder);
+
+// A covered view change in the user's window, in two steps, so the daemon can act in between:
+// cover_show puts a still picture over the window and shows a space (or a tab); cover_restore
+// shows the user's space and tab again and removes the picture. The core restores by itself
+// after 5 s, so a lost daemon cannot leave the picture up.
+static struct { NSWindow *window, *cover; NSResponder *responder; NSString *wid, *space, *tab; NSInteger serial; } DPCov;
+
+static void DPCoverRestore(void (^done)(NSDictionary *)) {
+    if (!DPCov.window) return done(@{ @"restored": @NO });
+    NSString *wid = DPCov.wid, *space = DPCov.space, *tab = DPCov.tab;
+    id cur = nil;
+    for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:wid]) cur = x;
+    for (id p in [cur valueForKey:@"appleScriptProfiles"]) if ([[p valueForKey:@"name"] isEqual:space]) DPFocusScript(p);
+    DPAfter(0.3, ^{
+        id sw3 = nil, p3 = nil, t3 = nil;
+        if (tab && DPFindScriptTab(tab, &sw3, &p3, &t3) && ![[t3 valueForKey:@"isFocused"] boolValue]) DPFocusScript(t3);
+        DPAfter(0.2, ^{
+            DPRestoreFocus(DPCov.window, DPCov.responder);
+            DPAfter(0.25, ^{
+                DPAgentAction = NO;
+                [DPCov.cover orderOut:nil];
+                [DPCov.cover close];
+                id now = nil;
+                for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:wid]) now = x;
+                NSDictionary *r = @{ @"restored": @YES, @"userSpace": [[now valueForKey:@"activeProfile"] valueForKey:@"name"] ?: @"",
+                                     @"userTab": [[now valueForKey:@"activeTab"] valueForKey:@"tabId"] ?: @"", @"userTabBefore": tab ?: @"", @"userSpaceBefore": space ?: @"" };
+                DPCov.window = nil; DPCov.cover = nil; DPCov.responder = nil; DPCov.wid = DPCov.space = DPCov.tab = nil;
+                done(r);
+            });
+        });
+    });
+}
+
+static void DPCoverShow(NSDictionary *req, DPReplyBlock reply) {
+    if (DPCov.window) return reply(nil, @"a covered change is already running");
+    NSWindow *agent = DPAgentWindow();
+    id sw = nil, target = nil;
+    if (req[@"tab"]) {
+        id p = nil;
+        if (!DPFindScriptTab(req[@"tab"], &sw, &p, &target)) return reply(nil, @"no tab with that id in the user's window");
+    } else {
+        for (id x in [NSApp valueForKey:@"appleScriptWindows"]) {
+            if (agent && [agent.identifier isEqual:[x valueForKey:@"windowId"]]) continue;
+            if (req[@"window"] && ![req[@"window"] isEqual:[x valueForKey:@"windowId"]]) continue;
+            if (!sw) sw = x;
+        }
+        for (id p in [sw valueForKey:@"appleScriptProfiles"]) if ([[p valueForKey:@"name"] isEqual:req[@"space"]]) target = p;
+        if (!target) return reply(nil, [NSString stringWithFormat:@"no space named %@", req[@"space"]]);
+    }
+    NSString *wid = [sw valueForKey:@"windowId"];
+    NSWindow *window = DPWindowWithID(wid);
+    if (!window) return reply(nil, @"the user's window is not open");
+    NSString *imagePath = req[@"image"];
+    NSImage *still = imagePath.length ? [[NSImage alloc] initWithContentsOfFile:imagePath] : nil;
+    if (imagePath.length && !still) return reply(nil, @"could not read the still image");
+    if (!still && (window.occlusionState & NSWindowOcclusionStateVisible))
+        return reply(nil, @"the user's window is on screen, so a covered change needs a still image of it");
+    NSWindow *cover = nil;
+    if (still) {
+        still.size = window.frame.size;
+        cover = [[NSWindow alloc] initWithContentRect:window.frame styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        cover.releasedWhenClosed = NO;
+        cover.opaque = NO;
+        cover.backgroundColor = NSColor.clearColor;
+        cover.hasShadow = NO;
+        cover.level = window.level;
+        cover.excludedFromWindowsMenu = YES;
+        NSImageView *view = [NSImageView imageViewWithImage:still];
+        view.imageScaling = NSImageScaleAxesIndependently;
+        view.frame = (NSRect){ NSZeroPoint, window.frame.size };
+        cover.contentView = view;
+        [cover orderWindow:NSWindowAbove relativeTo:window.windowNumber];
+    }
+    DPCov.window = window; DPCov.cover = cover; DPCov.responder = window.firstResponder; DPCov.wid = wid;
+    DPCov.space = [[sw valueForKey:@"activeProfile"] valueForKey:@"name"];
+    DPCov.tab = [[sw valueForKey:@"activeTab"] valueForKey:@"tabId"];
+    NSInteger serial = ++DPCov.serial;
+    DPAgentAction = YES;
+    DPAfter(0.08, ^{
+        DPFocusScript(target);
+        DPAfter(0.5, ^{
+            id browser = DPBrowserOfWindow(window);
+            id sidObj = [browser respondsToSelector:@selector(sessionId)] ? [browser valueForKey:@"sessionId"] : nil;
+            id sid = [sidObj respondsToSelector:@selector(identifier)] ? [sidObj valueForKey:@"identifier"] : nil;
+            reply(@{ @"chromeWindowId": sid ?: NSNull.null, @"covered": @(cover != nil) }, nil);
+        });
+    });
+    DPAfter(5.0, ^{ if (DPCov.window && DPCov.serial == serial) DPCoverRestore(^(NSDictionary *r) {}); });
+}
+
+static void DPWake(NSString *tabID, NSString *imagePath, DPReplyBlock reply) {
+    id sw = nil, profile = nil, tab = nil;
+    if (!tabID.length || !DPFindScriptTab(tabID, &sw, &profile, &tab)) return reply(nil, @"no tab with that id in the user's window");
+    NSString *wid = [sw valueForKey:@"windowId"];
+    NSWindow *window = DPWindowWithID(wid);
+    if (!window) return reply(nil, @"the tab's window is not open");
+    NSString *space = [profile valueForKey:@"name"];
+    NSString *shownSpace = [[sw valueForKey:@"activeProfile"] valueForKey:@"name"];
+    NSString *shownTab = [[sw valueForKey:@"activeTab"] valueForKey:@"tabId"];
+    NSImage *still = imagePath.length ? [[NSImage alloc] initWithContentsOfFile:imagePath] : nil;
+    // No image means the window is not on screen (display asleep, another desktop, minimized):
+    // macOS cannot capture it, and nobody can see it, so no cover is needed.
+    if (imagePath.length && !still) return reply(nil, @"could not read the still image");
+    if (!still && (window.occlusionState & NSWindowOcclusionStateVisible))
+        return reply(nil, @"the user's window is on screen, so wake needs a still image of it");
+    still.size = window.frame.size;
+
+    NSWindow *cover = nil;
+    if (still) {
+        cover = [[NSWindow alloc] initWithContentRect:window.frame styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        cover.releasedWhenClosed = NO;
+        cover.opaque = NO;
+        cover.backgroundColor = NSColor.clearColor;
+        cover.hasShadow = NO;
+        cover.level = window.level;
+        cover.excludedFromWindowsMenu = YES;
+        NSImageView *view = [NSImageView imageViewWithImage:still];
+        view.imageScaling = NSImageScaleAxesIndependently;
+        view.frame = (NSRect){ NSZeroPoint, window.frame.size };
+        cover.contentView = view;
+        [cover orderWindow:NSWindowAbove relativeTo:window.windowNumber];
+    }
+    NSResponder *before = window.firstResponder;
+    DPAgentAction = YES;
+
+    void (^finish)(NSString *) = ^(NSString *err) {
+        DPRestoreFocus(window, before);
+        DPAfter(0.25, ^{
+            DPAgentAction = NO;
+            [cover orderOut:nil];
+            [cover close];
+            id sw2 = nil, p2 = nil, t2 = nil;
+            DPFindScriptTab(tabID, &sw2, &p2, &t2);
+            id now = nil;
+            for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:wid]) now = x;
+            reply(@{ @"space": space ?: @"", @"userSpace": [[now valueForKey:@"activeProfile"] valueForKey:@"name"] ?: @"",
+                     @"userTab": [[now valueForKey:@"activeTab"] valueForKey:@"tabId"] ?: @"", @"userTabBefore": shownTab ?: @"" }, err);
+        });
+    };
+    // One frame for the cover to reach the screen, then show the tab.
+    DPAfter(0.08, ^{
+        DPFocusScript(tab);
+        DPAfter(0.5, ^{
+            // Back to the user's space and tab.
+            id cur = nil;
+            for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:wid]) cur = x;
+            for (id p in [cur valueForKey:@"appleScriptProfiles"]) if ([[p valueForKey:@"name"] isEqual:shownSpace]) DPFocusScript(p);
+            DPAfter(0.3, ^{
+                id sw3 = nil, p3 = nil, t3 = nil;
+                if (shownTab && DPFindScriptTab(shownTab, &sw3, &p3, &t3) && ![[t3 valueForKey:@"isFocused"] boolValue]) DPFocusScript(t3);
+                DPAfter(0.2, ^{ finish(nil); });
+            });
+        });
+    });
+}
+
 #pragma mark - Sidebar lookup
 
 static NSString *DPRowTitle(NSView *tab) {
@@ -235,7 +417,9 @@ static NSInteger DPGroupDepth(NSView *row);
 
 // The one sidebar row with this title. More than one match is an error: a wrong row can close the
 // user's tab (measured: "Close" on a duplicate "New Tab" title closed the user's start page).
+static NSView *DPTabRowByID(NSString *tabID, NSString **error);
 static NSView *DPTabRowChecked(NSString *title, NSString **error) {
+    if ([title hasPrefix:@"id:"]) return DPTabRowByID([title substringFromIndex:3], error);
     NSMutableArray<NSView *> *hits = [NSMutableArray array];
     for (NSView *row in DPAllTabRows())
         if ([DPRowTitle(row) isEqualToString:title] && (DPWantDepth < 0 || DPGroupDepth(row) == DPWantDepth)) [hits addObject:row];
@@ -246,6 +430,17 @@ static NSView *DPTabRowChecked(NSString *title, NSString **error) {
 }
 
 static NSView *DPTabRow(NSString *title) { return DPTabRowChecked(title, NULL); }
+
+// A tab given as "id:<Dia tab id>" is found by Dia's own tab id, not by its title.
+static NSString *DPRowTabID(NSView *tab);
+static NSView *DPTabRowByID(NSString *tabID, NSString **error) {
+    NSMutableArray<NSView *> *hits = [NSMutableArray array];
+    for (NSView *row in DPAllTabRows()) if ([DPRowTabID(row) isEqualToString:tabID]) [hits addObject:row];
+    if (hits.count == 1) return hits.firstObject;
+    if (error) *error = hits.count ? [NSString stringWithFormat:@"%lu sidebar rows show tab %@", (unsigned long)hits.count, tabID]
+                                   : [NSString stringWithFormat:@"no sidebar row on screen shows tab %@", tabID];
+    return nil;
+}
 
 // Dia's own id for the tab a sidebar row shows: the tabID of its TabContentController. This is the
 // same id the scripting model gives (the "id" of a tab in any space).
@@ -803,10 +998,25 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     // No "wake by selecting the tab in the user's window": measured, it shows the other space for
     // about 300 ms and brings Dia to the front, even with screen updates disabled.
+    // Loads a sleeping tab of the user's window in place, in any space, and puts the user's view back.
+    // Dia loads a tab only when a window shows it. So the core covers the user's window with a still
+    // picture of it (taken by the daemon, which may record the screen), shows the tab, shows the
+    // user's space and tab again, and removes the picture. Hooks stop any raise or activation.
+    if ([cmd isEqualToString:@"wake"]) return DPWake(req[@"tab"], req[@"image"], reply);
+    if ([cmd isEqualToString:@"cover_show"]) return DPCoverShow(req, reply);
+    // The Chromium window id of the space a user window shows now.
+    if ([cmd isEqualToString:@"shownwindow"]) {
+        NSWindow *w = DPWindowWithID(req[@"window"]);
+        id browser = w ? DPBrowserOfWindow(w) : nil;
+        id sidObj = [browser respondsToSelector:@selector(sessionId)] ? [browser valueForKey:@"sessionId"] : nil;
+        id sid = [sidObj respondsToSelector:@selector(identifier)] ? [sidObj valueForKey:@"identifier"] : nil;
+        return sid ? reply(@{ @"chromeWindowId": sid }, nil) : reply(nil, @"no Chromium window for that window");
+    }
+    if ([cmd isEqualToString:@"cover_restore"]) return DPCoverRestore(^(NSDictionary *r) { reply(r, nil); });
     // Every tab of every space in the user's window, from Dia's scripting model, by Dia tab id.
     // Titles only when asked, because they are the user's private data.
     if ([cmd isEqualToString:@"spacetabs"]) {
-        NSWindow *agent = DPAgentWindow();
+        NSWindow *agent = [req[@"all"] boolValue] ? nil : DPAgentWindow();
         BOOL titles = [req[@"titles"] boolValue];
         NSMutableArray *out = [NSMutableArray array];
         for (id sw in [NSApp valueForKey:@"appleScriptWindows"]) {
@@ -825,7 +1035,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
                     [tabs addObject:d];
                 }
                 [out addObject:@{ @"window": wid ?: @"", @"space": name ?: @"", @"spaceID": DPSwiftValue(p, @"spaceID") ?: @"",
-                                  @"shown": @([name isEqual:shown]), @"tabs": tabs }];
+                                  @"shown": @([name isEqual:shown]), @"windowNumber": @(DPWindowWithID(wid).windowNumber), @"tabs": tabs }];
             }
         }
         return reply(out, nil);
@@ -993,9 +1203,17 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         NSWindow *window = DPSidebarWindow(tab);
         NSResponder *before = window.firstResponder;
         NSString *ran = item.title;
+        // While the item runs and Dia settles, Dia may not raise a window or activate itself.
+        DPAgentAction = YES;
         DPRunItem(item);
         DPRestoreFocus(window, before);
-        return reply(@{ @"ran": ran }, nil);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            DPAgentAction = NO;
+            NSWindow *agent = DPAgentWindow();
+            if (agent && agent.alphaValue != 0) DPHide(agent);
+            reply(@{ @"ran": ran }, nil);
+        });
+        return;
     }
     reply(nil, [NSString stringWithFormat:@"unknown cmd %@", cmd]);
 }

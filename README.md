@@ -102,11 +102,15 @@ bun test
 How `open_in_space` works:
 
 1. `space_tabs` reads the scripting model. It gives each tab's Dia id, space and url. Titles come only when asked.
-2. When Chromium has the tab loaded, the agent uses it in place, also in a space you do not look at. Dia gives no direct link from its tab id to Chromium's tab id, so the match is by url. Only a unique match counts.
-3. Otherwise the core shows that space in a hidden agent window. The window is a real Dia window, made with File > New Window. Hooks keep it at alpha 0, behind all windows, deaf to the mouse, and stop Dia from activating. It uses the same Chromium profile, so it has the same logins as the space.
-4. The core reports the Chromium window id of that space in the agent window (`ArcBrowser.sessionId.identifier`). The extension opens the page there. `finish` closes the tab.
+2. With `diaTabId`, the agent gets your own tab. A loaded tab is used in place, by a unique url match. A sleeping tab loads in place: Dia loads a tab only when a window shows it, so the core shows it under a still picture of your window, then shows your space and tab again. The new Chromium tab is the one that was not there before, so that match is exact.
+3. With `space` and `url`, the agent makes a new tab in that space, in its "· working" group. A new tab joins the space its window shows, so the core shows that space for a moment, under the picture.
+4. With `background`, the page opens in the hidden agent window instead. That window is a real Dia window, kept at alpha 0, behind all windows, and deaf to the mouse.
 
-Measured on 2026-12-23: the agent window switched spaces 3 times, and it opened and read a GridLink page. Your window had 0 px change, and T3 Code stayed on top in every frame.
+The picture: the daemon takes it with `screencapture -l`. When macOS cannot capture your window, the window is not on screen. The core then works without a picture, but it refuses when the window is on screen. Hooks stop Dia from raising a window or activating itself during the change. The core puts the view back by itself after 5 s.
+
+Measured on 2026-12-23, with the display asleep: a sleeping Personal tab loaded in place while the window showed GridLink, and the agent read it (9904 characters, 250 refs). A new tab opened in Personal, in the agent's group. The window stayed on GridLink and the same tab. The look of the picture on a live screen is not measured yet.
+
+Pinned tabs and favorites belong to the space and show in every window. Everyday tabs belong to one window. Dia's tab menu item "Pin" makes a favorite.
 
 The agent window and a relaunch: Dia restores the agent window at relaunch as a plain visible window. The core keeps the window's identifier in `agent-window.txt`, hides that window when it loads, and closes it before Dia quits.
 

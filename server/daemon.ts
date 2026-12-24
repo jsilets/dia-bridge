@@ -71,7 +71,16 @@ function groupIdOf(cmd: string, arg: any): number | undefined {
 async function ownerOfTab(cs: Conn[], tabId: number): Promise<Conn | undefined> {
   const known = tabOwner.get(tabId);
   if (known && cs.includes(known)) return known;
-  const found = await Promise.all(cs.map(c => send(c, "call", ["tabs.get", [tabId]], 5000).then(t => (learn(c, "tabs.get", t), c), () => undefined)));
+  // In Dia, tabs.get also answers for a tab of another profile, but debugger.attach there hangs.
+  // So the owner is the connection whose own windows hold the tab's window.
+  const found = await Promise.all(cs.map(async c => {
+    const t = await send(c, "call", ["tabs.get", [tabId]], 5000).catch(() => undefined);
+    if (!t) return undefined;
+    const wins: any[] = await send(c, "call", ["windows.getAll", [{}]], 5000).catch(() => []);
+    if (!wins.some(w => w.id === t.windowId)) return undefined;
+    learn(c, "tabs.get", t);
+    return c;
+  }));
   return found.find(Boolean);
 }
 
@@ -197,11 +206,25 @@ setInterval(async () => {
 }, 2000);
 
 // ---------- client socket ----------
+// Bun's socket.write sends only what fits now and returns the byte count, so keep the rest
+// and send it on drain. Without this a large reply (a page's text) lost its end, and the caller hung.
+function sendLine(sock: any, line: string) {
+  sock.out = Buffer.concat([sock.out ?? Buffer.alloc(0), Buffer.from(line + "\n")]);
+  flush(sock);
+}
+function flush(sock: any) {
+  while (sock.out?.length) {
+    const n = sock.write(sock.out);
+    if (n <= 0) return;
+    sock.out = sock.out.subarray(n);
+  }
+}
 if (existsSync(DAEMON_SOCK)) unlinkSync(DAEMON_SOCK);
 Bun.listen({
   unix: DAEMON_SOCK,
   socket: {
     open(sock) { (sock as any).buf = ""; },
+    drain(sock) { flush(sock); },
     async data(sock, chunk) {
       (sock as any).buf += chunk.toString();
       let nl: number;
@@ -209,8 +232,8 @@ Bun.listen({
         const line = (sock as any).buf.slice(0, nl);
         (sock as any).buf = (sock as any).buf.slice(nl + 1);
         let req: any;
-        try { req = JSON.parse(line); } catch { sock.write(JSON.stringify({ ok: false, err: "bad json" }) + "\n"); continue; }
-        handle(req).then(reply => sock.write(JSON.stringify({ id: req.id, ...reply }) + "\n"));
+        try { req = JSON.parse(line); } catch { sendLine(sock, JSON.stringify({ ok: false, err: "bad json" })); continue; }
+        handle(req).then(reply => sendLine(sock, JSON.stringify({ id: req.id, ...reply })));
       }
     },
   },
