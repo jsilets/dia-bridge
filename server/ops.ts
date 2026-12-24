@@ -542,6 +542,9 @@ export const TOOLS: Tool[] = [
   { name: "debug_call_on", description: "Debug only: run one tabs/tabGroups/windows API call on one extension connection, by index from status.profiles.",
     input: { index: num("Connection index"), path: str("API path such as tabs.create"), args: { type: "array", description: "Arguments" } }, required: ["index", "path"],
     async run(ctx, a) { const args = typeof a.args === "string" ? JSON.parse(a.args) : a.args ?? []; return ctx.ext.call("callOn", [a.index, a.path, args]); } },
+  { name: "debug_icon_set", description: "Debug only: show one candidate toolbar icon set (m1 to m4) in every profile, to compare them in the real toolbar.",
+    input: { name: str("m1, m2, m3 or m4") }, required: ["name"],
+    async run(ctx, a) { return ctx.ext.call("iconSetAll", a.name); } },
   { name: "tab_move", description: "Move a tab to an index in its window. Set ungroup to take it out of its group first, or groupId to put it in a group.",
     input: { tabId: num("The tab to move"), index: num("The new index; -1 is the end"), ungroup: { type: "boolean", description: "Take the tab out of its group first" }, groupId: num("A group to put the tab in") },
     required: ["tabId"], async run(ctx, a) {

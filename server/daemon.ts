@@ -140,6 +140,8 @@ const ext: Ext = {
     if (cmd === "connections") return connectionReport();
     // Debug: send one call to one connection, by its place in the connection list.
     if (cmd === "callOn") { const [i, path, args] = arg as [number, string, unknown[]]; const c = [...conns][i]; return c ? send(c, "call", [path, args], timeoutMs) : Promise.reject(new Error("no such connection")); }
+    // Debug: every connection of the newest extension shows one candidate icon set.
+    if (cmd === "iconSetAll") return Promise.all(newest().map(c => send(c, "iconSet", arg, timeoutMs)));
     return route(cmd, arg, timeoutMs);
   },
 };

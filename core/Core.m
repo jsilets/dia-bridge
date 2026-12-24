@@ -1915,7 +1915,10 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Optional rect {x,y,w,h} in window points, from the top left.
     if ([cmd isEqualToString:@"render"]) {
         NSWindow *win = nil;
-        for (NSWindow *w in NSApp.orderedWindows)
+        // {"agent": true}: the hidden agent window. It draws its toolbar like a user window, so this
+        // shows real Dia chrome for a page without changing what the user's window shows.
+        if ([req[@"agent"] boolValue]) win = DPAgentWindow();
+        else for (NSWindow *w in NSApp.orderedWindows)
             if (w.isVisible && w.alphaValue > 0.5 && w.frame.size.width > 600 && [w.contentView isKindOfClass:NSView.class]) { win = w; break; }
         if (!win) return reply(nil, @"no visible Dia window");
         NSView *v = win.contentView.superview ?: win.contentView;
