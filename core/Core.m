@@ -262,6 +262,16 @@ static void DPFocusScript(id obj) {
     @try { ((void (*)(id, SEL, id))objc_msgSend)(obj, @selector(focus:), nil); } @catch (NSException *e) {}
 }
 
+// Calls done once the scripting window's active tab is tabID, or after `tries` checks 0.2 s apart.
+// It reads a fresh scripting window each time: one scripting object keeps the values it had when it was made.
+static void DPWhenShown(NSString *windowID, NSString *tabID, int tries, void (^done)(BOOL, NSString *)) {
+    id sw = nil;
+    for (id x in [NSApp valueForKey:@"appleScriptWindows"]) if ([[x valueForKey:@"windowId"] isEqual:windowID]) sw = x;
+    BOOL shown = [[[sw valueForKey:@"activeTab"] valueForKey:@"tabId"] isEqual:tabID];
+    if (shown || tries <= 0) { done(shown, [[sw valueForKey:@"activeProfile"] valueForKey:@"name"] ?: @""); return; }
+    DPAfter(0.2, ^{ DPWhenShown(windowID, tabID, tries - 1, done); });
+}
+
 // The scripting window, space and tab for a Dia tab id, in the user's windows only.
 static BOOL DPFindScriptTab(NSString *tabID, id *outWindow, id *outProfile, id *outTab) {
     NSWindow *agent = DPAgentWindow();
@@ -3226,9 +3236,9 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         id sw = nil, p = nil, t = nil;
         if (!DPFindScriptTab(req[@"tab"], &sw, &p, &t)) return reply(nil, @"no such tab in the user's window");
         DPFocusScript(t);
-        DPAfter(0.5, ^{
-            reply(@{ @"space": [[sw valueForKey:@"activeProfile"] valueForKey:@"name"] ?: @"",
-                     @"shown": @([[[sw valueForKey:@"activeTab"] valueForKey:@"tabId"] isEqual:req[@"tab"]]) }, nil);
+        // A switch of space takes Dia a moment: check every 0.2 s, for at most 2 s.
+        DPWhenShown([sw valueForKey:@"windowId"], req[@"tab"], 10, ^(BOOL shown, NSString *space) {
+            reply(@{ @"space": space, @"shown": @(shown) }, nil);
         });
         return;
     }
