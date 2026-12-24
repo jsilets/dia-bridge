@@ -183,8 +183,14 @@ bun test
 How `open_in_space` works:
 
 1. `space_tabs` reads the scripting model. It gives each tab's Dia id, space and url. Titles come only when asked.
-2. With `diaTabId`, the agent gets your own tab. A loaded tab is used in place, by a unique url match. A sleeping tab in a space that your window does not show fails with "that tab is asleep". Dia loads a tab only when a window shows it.
-3. With `space` and `url`, the agent makes a new tab in its own agent group. This works only in the space that your window shows. For another space it fails.
+2. With `diaTabId`, the agent gets your own tab, in any space. When the tab's content pane already has a `tabSessionID` and the extension knows that tab, the agent uses it. A sleeping tab wakes in place through Dia's own tab store, with no space switch:
+   1. `bgtab` makes a carrier tab with the same URL, with `.loadInBackground`, next to the tab. Dia loads its page, also in a hidden space.
+   2. The bridge waits until the carrier's pane has a `tabSessionID` that the extension knows (at most 10 s).
+   3. `movecontent` moves that pane into your tab, and closes the carrier through `_closeTabs` in the same main-queue turn. The space keeps one row and its selection.
+   4. `closepanes` closes the old sleeping pane with `.preserve`. `flushtabs` writes the change.
+   The tab keeps its Dia id and its place. The returned `tabId` is the pane's `tabSessionID`.
+3. With `space` and `url`, the agent makes a new tab in its own agent group. In the space that your window shows, the extension makes it. In another space, `bgtab` makes Dia's own background tab at the end of that space's Recents, and `tabs.group` puts it in the agent group in that space's Chromium window.
+   The core picks the window by `window` (from `spacetabs`) and the profile's controller by `forTab` (a tab that the controller holds). A space with no tab fails, because the bridge cannot find its controller.
 4. With `background`, the page opens in the hidden agent window instead. That window is a real Dia window, kept at alpha 0, behind all windows, and deaf to the mouse. Pinned tabs and favorites show in it too, so an agent can load one there, and your click takes over the live page.
 
 The earlier "covered switch" showed the other space under a still picture of your window. It is off, because it is a screen trick and not a real load. The code stays behind `allowCoveredSwitch` for tests only.
