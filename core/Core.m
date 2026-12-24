@@ -1730,7 +1730,8 @@ static NSDictionary *DPDiaTabForSession(uint64_t session, NSString **err) {
             Ivar qv = c ? class_getInstanceVariable(object_getClass(c), "tabQueryUtilities") : NULL;
             if (!qv) continue;
             uint8_t *q = (uint8_t *)(__bridge void *)c + ivar_getOffset(qv);
-            for (NSString *tid in ids.array) {
+            // A copy: ids.array is a live view of ids, and the loop removes ids (measured: an exception with 140 tabs).
+            for (NSString *tid in [ids.array copy]) {
                 uint8_t model[1024] = { 0 };
                 DPSwiftStr t = DPSwiftString(tid);
                 ((TabFn)DPLabWord(q + 144))(model, t.a, t.b, (void *)DPLabWord(q + 152));
