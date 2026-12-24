@@ -93,6 +93,16 @@ async function rowLine(ctx: Ctx, tabId: number, text: string, italic = false) {
   if (!ids?.tab) return;
   await hostCall("rowline", { tab: ids.tab, text, status: italic }).catch(() => {});
 }
+// Dia's agent hand on the page, drawn by the core over the shown web view (it draws nothing for a tab
+// the user does not see). It flies to (x, y) in CSS pixels; this waits for the flight, at most 600 ms,
+// so the click lands when the hand arrives. "hide" takes it away; the core also hides it after 8 s idle.
+async function pageCursor(ctx: Ctx, tabId: number, action: "move" | "click" | "type" | "hide", p?: { x: number; y: number }) {
+  const ids = await rowIds(ctx, tabId);
+  if (!ids?.tab) return;
+  const r: any = await hostCall("pagecursor", { tab: ids.tab, action, ...(p ? { x: p.x, y: p.y } : {}) }).catch(() => null);
+  const flight = Number(r?.flight);
+  if (flight > 0) await sleep(Math.min(flight, 0.6) * 1000);
+}
 function clearRowTimers(tabId: number) { for (const t of rowTimers.get(tabId) ?? []) clearTimeout(t); rowTimers.delete(tabId); }
 function acting(ctx: Ctx, tabId: number) {
   clearRowTimers(tabId);
@@ -339,6 +349,7 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
   if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
   state.refs.delete(tabId);
   state.lines.delete(tabId);
+  await pageCursor(ctx, tabId, "hide");
   // Only an agent's own tab stays in its agent group after finish; the other modes remove that group.
   // Without a record (finished before), the tab's group counts when it is one of this agent's groups.
   if (rec?.mode !== "hidden") {
@@ -570,6 +581,7 @@ export const TOOLS: Tool[] = [
       refuseIfNeeds(tabId);
       setLine(ctx, tabId, a.intent || `Clicking ${quoted(tabId, a.ref)}`);
       const p = await centerOf(ctx, tabId, refNode(tabId, a.ref));
+      await pageCursor(ctx, tabId, "click", p);
       await mouseClick(ctx, tabId, p.x, p.y, a.double ? 2 : 1);
       await sleep(600);
       const needsUser = await checkNeeds(ctx, tabId);
@@ -582,6 +594,8 @@ export const TOOLS: Tool[] = [
       refuseIfNeeds(tabId);
       setLine(ctx, tabId, a.intent || `Typing in ${quoted(tabId, a.ref)}`);
       const backendNodeId = refNode(tabId, a.ref);
+      const at = await hostAvailable() ? await centerOf(ctx, tabId, backendNodeId).catch(() => null) : null;
+      if (at) await pageCursor(ctx, tabId, "type", at);
       await cdp(ctx, tabId, "DOM.focus", { backendNodeId });
       const field = await cdp(ctx, tabId, "Runtime.evaluate", { returnByValue: true,
         expression: "(e => e ? [e.type || '', e.autocomplete || '', e.name || ''].join('|').toLowerCase() : '')(document.activeElement)" });

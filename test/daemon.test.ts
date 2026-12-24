@@ -256,7 +256,9 @@ function startFakeHost() {
         for (const line of chunk.toString().split("\n").filter(Boolean)) {
           const req = JSON.parse(line);
           hostCalls.push(req);
-          const res = req.cmd === "tabstate" ? { tabID: `DIA-${req.tab}`, state: "contentID: 0000AAAA-0000-0000-0000-00000000000A" } : { ok: true };
+          if (req.cmd === "pagecursor") cdpLog.push({ method: `host:pagecursor:${req.action}`, params: req });  // its order among the page input
+          const res = req.cmd === "tabstate" ? { tabID: `DIA-${req.tab}`, state: "contentID: 0000AAAA-0000-0000-0000-00000000000A" }
+            : req.cmd === "pagecursor" ? { shown: 1, flight: req.action === "hide" ? 0 : 0.05 } : { ok: true };
           s.write(JSON.stringify({ id: req.id, ok: true, res }) + "\n");
         }
       },
@@ -299,5 +301,28 @@ test("finish on a wrapped tab keeps its done check after its agent group goes aw
     await Bun.sleep(100);
     // finish removes the wrapping group itself, so the done check must not end with it.
     expect(statusCalls().at(-1)).toMatchObject({ keep: true, endWithGroup: false, set: { isAgentUnread: true, doneStickerCount: 1 } });
+  } finally { host.stop(true); }
+});
+
+test("click and type move Dia's agent hand to the element first, and finish hides it", async () => {
+  const host = startFakeHost();
+  try {
+    await callTool("snapshot", { tabId: 2 });
+    cdpLog.length = 0;
+    await callTool("click", { tabId: 2, ref: "e2" });
+    const order = cdpLog.map(c => c.method);
+    expect(order.indexOf("host:pagecursor:click")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("host:pagecursor:click")).toBeLessThan(order.findIndex((m, i) => m === "Input.dispatchMouseEvent" && cdpLog[i].params.type === "mousePressed"));
+    expect(cdpLog.find(c => c.method === "host:pagecursor:click")!.params).toMatchObject({ tab: expect.stringMatching(/^DIA-/), x: 120, y: 210 });
+
+    cdpLog.length = 0;
+    await callTool("type", { tabId: 2, ref: "e1", text: "maria@northwind.test" });
+    const typed = cdpLog.map(c => c.method);
+    expect(typed.indexOf("host:pagecursor:type")).toBeLessThan(typed.indexOf("DOM.focus"));
+    expect(cdpLog.find(c => c.method === "host:pagecursor:type")!.params).toMatchObject({ x: 120, y: 210 });
+
+    hostCalls.length = 0;
+    await callTool("finish", { tabId: 2 });
+    expect(hostCalls.filter(c => c.cmd === "pagecursor").map(c => c.action)).toEqual(["hide"]);
   } finally { host.stop(true); }
 });

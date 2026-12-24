@@ -1606,6 +1606,163 @@ static void DPKeepSignals(NSString *tabID, NSDictionary *set, NSString *content,
     }
 }
 
+// ---------- the agent's cursor on the page ----------
+// Dia's own in-page cursor for its browser-use agent is ContentPane.BrowserUseWebCursorView. Dia feeds it
+// from a BrowserUsePageInteraction that only Dia's own agent run makes, through Swift calls with no
+// symbols. The view has no usable Objective-C initializer: -initWithFrame: traps (measured in the lab,
+// 2026-12-24). So the core draws its own cursor with Dia's own artwork, the hand images
+// BrowserUseHand/Pointing, /Pressing and /Typing from BoostBrowser_SharedAssets.bundle. The cursor is a
+// view over the tab's web view. Its hitTest: returns nil, so it never takes a click, a scroll or a hover.
+static NSView *DPFindViewBySuffix(NSView *root, NSString *suffix) {
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
+    while (queue.count) {
+        NSView *v = queue.firstObject; [queue removeObjectAtIndex:0];
+        if ([NSStringFromClass(v.class) hasSuffix:suffix]) return v;
+        [queue addObjectsFromArray:v.subviews];
+    }
+    return nil;
+}
+// The web view host of a tab, when a user window shows that tab now. Nil otherwise.
+static NSView *DPShownWebHost(NSString *tabID) {
+    NSWindow *agent = DPAgentWindow();
+    for (id sw in [NSApp valueForKey:@"appleScriptWindows"]) {
+        NSString *wid = [sw valueForKey:@"windowId"];
+        if (agent && [agent.identifier isEqual:wid]) continue;
+        BOOL hit = NO;
+        for (id t in [[sw valueForKey:@"activeProfile"] valueForKey:@"appleScriptTabs"]) if ([[t valueForKey:@"tabId"] isEqual:tabID] && [[t valueForKey:@"isFocused"] boolValue]) hit = YES;
+        if (!hit) continue;
+        for (NSWindow *w in NSApp.windows) if ([w.identifier isEqual:wid] && w.contentView) return DPFindViewBySuffix(w.contentView, @"WebContentsPaneHostView");
+    }
+    return nil;
+}
+static NSImage *DPHandImage(NSString *name) {
+    static NSBundle *b;
+    if (!b) b = [NSBundle bundleWithPath:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"BoostBrowser_SharedAssets.bundle"]];
+    return [b imageForResource:[@"BrowserUseHand/" stringByAppendingString:name]];
+}
+static NSView *DPNoHit(NSView *self, SEL _cmd, NSPoint p) { return nil; }
+static BOOL DPYes(NSView *self, SEL _cmd) { return YES; }
+// A plain view class that takes no mouse event. Made once per Dia run; a reloaded core points it at its own code.
+static Class DPPageCursorClass(void) {
+    Class c = objc_getClass("DPBridgePageCursorView");
+    if (!c) { c = objc_allocateClassPair(NSView.class, "DPBridgePageCursorView", 0); objc_registerClassPair(c); }
+    class_replaceMethod(c, @selector(hitTest:), (IMP)DPNoHit, "@@:{CGPoint=dd}");
+    class_replaceMethod(c, @selector(isFlipped), (IMP)DPYes, "c@:");
+    return c;
+}
+static const void *DPCursorViewKey = &DPCursorViewKey;
+static const CGFloat DPHandSize = 79.5, DPHotX = 26, DPHotY = 9;  // the fingertip, from the image's top left
+static NSMutableDictionary<NSString *, NSDictionary *> *DPPageCursors;  // Dia tab id -> {x, y, action, at}
+static NSTimer *DPPageCursorTimer;
+static double DPPageCursorIdle = 8;  // seconds without a call, then the cursor goes away
+
+// The cursor view holds one container layer of our own (AppKit owns the view's backing layer and its
+// geometryFlipped flag); the container is flipped so that y counts from the top, like the page.
+static CALayer *DPHandLayer(NSView *cv) { return [cv.layer.sublayers.firstObject sublayers].firstObject; }
+// A CGImage at 2x, stored upside down: the container is flipped, and a flipped superlayer also flips
+// the contents of its sublayers, so the hand then draws upright. renderInContext: draws a CGImage
+// (an NSImage layer-contents object it may not).
+static id DPHandContents(NSImage *img) {
+    if (!img) return nil;
+    size_t w = (size_t)(img.size.width * 2), h = (size_t)(img.size.height * 2);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef g = CGBitmapContextCreate(NULL, w, h, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGContextTranslateCTM(g, 0, h); CGContextScaleCTM(g, 1, -1);
+    NSRect r = NSMakeRect(0, 0, w, h);
+    CGContextDrawImage(g, r, [img CGImageForProposedRect:&r context:nil hints:nil]);
+    CGImageRef out = CGBitmapContextCreateImage(g);
+    CGContextRelease(g); CGColorSpaceRelease(cs);
+    return CFBridgingRelease(out);
+}
+// Shows the sprite frame `i` of `n` from a strip image (Pressing has 3 frames, Typing 20).
+static void DPHandSprite(CALayer *hand, NSString *name, int frames, double seconds) {
+    NSImage *img = DPHandImage(name);
+    if (!img) return;
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    hand.contents = DPHandContents(img);
+    hand.contentsRect = CGRectMake(0, 0, 1.0 / frames, 1);
+    [CATransaction commit];
+    CAKeyframeAnimation *a = [CAKeyframeAnimation animationWithKeyPath:@"contentsRect"];
+    NSMutableArray *v = [NSMutableArray array];
+    for (int i = 0; i < frames; i++) [v addObject:[NSValue valueWithRect:NSMakeRect((CGFloat)i / frames, 0, 1.0 / frames, 1)]];
+    [v addObject:v.firstObject];
+    a.values = v; a.calculationMode = kCAAnimationDiscrete; a.duration = seconds;
+    [hand addAnimation:a forKey:@"sprite"];
+    CAKeyframeAnimation *s = [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+    s.values = @[ @1, @0.88, @1 ]; s.duration = MIN(seconds, 0.3);
+    [hand addAnimation:s forKey:@"press"];
+    DPAfter(seconds, ^{
+        [CATransaction begin]; [CATransaction setDisableActions:YES];
+        hand.contents = DPHandContents(DPHandImage(@"Pointing")); hand.contentsRect = CGRectMake(0, 0, 1, 1);
+        [CATransaction commit];
+    });
+}
+// Puts the cursor over the shown web view of a tab and flies it to (x, y), or takes it away (want = nil).
+// Returns the flight time in seconds, or -1 when the tab is not shown.
+static double DPPageCursorShow(NSString *tabID, NSDictionary *want, BOOL animate) {
+    NSView *host = DPShownWebHost(tabID);
+    if (!host) return -1;
+    NSView *cv = objc_getAssociatedObject(host, DPCursorViewKey);
+    if (!want) { [cv removeFromSuperview]; objc_setAssociatedObject(host, DPCursorViewKey, nil, OBJC_ASSOCIATION_RETAIN); return 0; }
+    BOOL fresh = !cv || !cv.superview;
+    if (fresh) {
+        cv = [[DPPageCursorClass() alloc] initWithFrame:host.frame];
+        cv.wantsLayer = YES;
+        cv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        CALayer *box = [CALayer layer];
+        box.frame = cv.layer.bounds; box.geometryFlipped = YES;
+        box.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        [cv.layer addSublayer:box];
+        CALayer *hand = [CALayer layer];
+        hand.bounds = CGRectMake(0, 0, DPHandSize, DPHandSize);
+        hand.anchorPoint = CGPointMake(DPHotX / DPHandSize, DPHotY / DPHandSize);
+        hand.contents = DPHandContents(DPHandImage(@"Pointing"));
+        hand.contentsScale = 2;
+        hand.shadowOpacity = 0.18; hand.shadowRadius = 3; hand.shadowOffset = CGSizeMake(0, -1);
+        [box addSublayer:hand];
+        [host.superview addSubview:cv positioned:NSWindowAbove relativeTo:host];
+        objc_setAssociatedObject(host, DPCursorViewKey, cv, OBJC_ASSOCIATION_RETAIN);
+    }
+    if (!NSEqualRects(cv.frame, host.frame)) cv.frame = host.frame;
+    CALayer *hand = DPHandLayer(cv);
+    CGPoint to = CGPointMake([want[@"x"] doubleValue], [want[@"y"] doubleValue]), from = hand.position;
+    double dist = hypot(to.x - from.x, to.y - from.y), secs = fresh || !animate ? 0 : MIN(0.6, MAX(0.25, dist / 1400));
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    hand.position = to;
+    [CATransaction commit];
+    if (fresh) {
+        CABasicAnimation *f = [CABasicAnimation animationWithKeyPath:@"opacity"]; f.fromValue = @0; f.toValue = @1; f.duration = 0.2;
+        [hand addAnimation:f forKey:@"fade"];
+    } else if (secs > 0) {
+        // A gentle arc, like Dia's own cursor flight: the control point sits off the straight line.
+        CGMutablePathRef path = CGPathCreateMutable();
+        CGPathMoveToPoint(path, NULL, from.x, from.y);
+        CGPoint mid = CGPointMake((from.x + to.x) / 2 - (to.y - from.y) * 0.18, (from.y + to.y) / 2 + (to.x - from.x) * 0.18);
+        CGPathAddQuadCurveToPoint(path, NULL, mid.x, mid.y, to.x, to.y);
+        CAKeyframeAnimation *a = [CAKeyframeAnimation animationWithKeyPath:@"position"];
+        a.path = path; a.duration = secs; a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [hand addAnimation:a forKey:@"flight"];
+        CGPathRelease(path);
+    }
+    NSString *action = want[@"action"];
+    if ([action isEqualToString:@"click"]) DPAfter(secs, ^{ DPHandSprite(hand, @"Pressing", 3, 0.3); });
+    if ([action isEqualToString:@"type"]) DPAfter(secs, ^{ DPHandSprite(hand, @"Typing", 20, 1.0); });
+    return secs;
+}
+// Twice a second: put the cursor on a tab the user opens while it is live, take it off a tab the user
+// leaves, and end a cursor after DPPageCursorIdle seconds without a call.
+static void DPPageCursorTick(void) {
+    for (NSString *tabID in DPPageCursors.allKeys) {
+        NSDictionary *want = DPPageCursors[tabID];
+        NSView *host = DPShownWebHost(tabID);
+        NSView *cv = host ? objc_getAssociatedObject(host, DPCursorViewKey) : nil;
+        if (-[want[@"at"] timeIntervalSinceNow] > DPPageCursorIdle) { DPPageCursorShow(tabID, nil, NO); [DPPageCursors removeObjectForKey:tabID]; continue; }
+        if (host && !cv.superview) DPPageCursorShow(tabID, @{ @"x": want[@"x"], @"y": want[@"y"] }, NO);
+    }
+    // A cursor view whose tab the window no longer shows: the web host changed, so drop views without a live entry.
+    if (!DPPageCursors.count) { [DPPageCursorTimer invalidate]; DPPageCursorTimer = nil; }
+}
+
 static void DPLabViewTree(NSView *v, int depth, NSMutableArray *out) {
     if (out.count > 200) return;
     NSString *layerInfo = v.layer ? [NSString stringWithFormat:@" layer=%@ sub=%lu contents=%d", NSStringFromClass(v.layer.class), (unsigned long)v.layer.sublayers.count, v.layer.contents != nil] : @"";
@@ -1659,6 +1816,12 @@ static NSDictionary *DPTypeInfo(const void *meta) {
         NSDictionary *f = DPSwiftStructFields(meta); NSMutableArray *fs = [NSMutableArray array];
         for (NSString *k in f) [fs addObject:[NSString stringWithFormat:@"%@ @%@ %@ size=%zu", k, f[k][0], DPTypeName(DPFieldTypeMeta(meta, k)), DPSwiftSize(DPFieldTypeMeta(meta, k))]];
         out[@"fields"] = [fs sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) { NSInteger x = [[a componentsSeparatedByString:@"@"][1] integerValue], y = [[b componentsSeparatedByString:@"@"][1] integerValue]; return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame; }];
+    } else if (*(uintptr_t *)meta == 0x201) {  // an enum: its case names, payload cases first
+        const uint8_t *desc = ((const uint8_t **)meta)[1], *fd = DPRel(desc + 16);
+        NSMutableArray *cs = [NSMutableArray array];
+        if (fd) { uint16_t rs = *(const uint16_t *)(fd + 10); uint32_t nr = *(const uint32_t *)(fd + 12);
+            for (uint32_t k = 0; k < nr; k++) { const char *nm = DPRel(fd + 16 + k * rs + 8); [cs addObject:nm ? @(nm) : @"?"]; } }
+        out[@"cases"] = cs;
     }
     return out;
 }
@@ -2222,6 +2385,73 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     // The signals the core keeps on rows, by Dia tab id: {set, content, reasserts}.
     if ([cmd isEqualToString:@"keptsignals"]) return reply(DPSignalWants ?: @{}, nil);
+    // The agent's cursor on the page, with Dia's own hand artwork, over the tab's web view.
+    // {tab: Dia tab id, x, y (CSS pixels from the top left of the viewport), action: move|click|type|hide}
+    if ([cmd isEqualToString:@"pagecursor"]) {
+        if (!tab) return reply(nil, @"tab is required");
+        NSString *action = req[@"action"] ?: @"move";
+        if (!DPPageCursors) DPPageCursors = [NSMutableDictionary dictionary];
+        if ([action isEqualToString:@"hide"]) {
+            double r = DPPageCursorShow(tab, nil, NO); [DPPageCursors removeObjectForKey:tab];
+            return reply(@{ @"hidden": @YES, @"shown": @(r >= 0) }, nil);
+        }
+        if (!DPHandImage(@"Pointing")) return reply(nil, @"no BrowserUseHand artwork in this Dia");
+        NSDictionary *want = @{ @"x": req[@"x"] ?: @0, @"y": req[@"y"] ?: @0, @"action": action, @"at": NSDate.date };
+        DPPageCursors[tab] = want;
+        double secs = DPPageCursorShow(tab, want, YES);
+        if (!DPPageCursorTimer) {
+            DPPageCursorTimer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { DPPageCursorTick(); }];
+            [NSRunLoop.mainRunLoop addTimer:DPPageCursorTimer forMode:NSRunLoopCommonModes];
+        }
+        // flight: seconds until the cursor arrives; the bridge waits that long before it sends the click.
+        return reply(@{ @"shown": @(secs >= 0), @"flight": @(MAX(secs, 0)) }, nil);
+    }
+    // Test-lab: render the content pane of a shown tab, with the cursor where it is drawn now (mid-flight too).
+    if ([cmd isEqualToString:@"panesnap"]) {
+        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"panesnap works only in the lab Dia");
+        NSView *host = tab ? DPShownWebHost(tab) : nil;
+        if (!host) return reply(nil, @"that tab is not shown");
+        NSView *pane = host; for (NSView *up = host; up; up = up.superview) if ([NSStringFromClass(up.class) hasSuffix:@"ContentPaneView"]) { pane = up; break; }
+        NSView *cv = objc_getAssociatedObject(host, DPCursorViewKey);
+        CALayer *hand = cv ? DPHandLayer(cv) : nil, *shown = hand.presentationLayer ?: hand;
+        CGPoint pos = shown.position; CGRect rect = [cv convertRect:cv.bounds toView:pane];
+        BOOL raw = [req[@"raw"] boolValue];  // raw: the cursor view's own layer tree, as Core Animation draws it
+        if (raw && cv) {
+            size_t w = (size_t)cv.bounds.size.width, hgt = (size_t)cv.bounds.size.height;
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef g = CGBitmapContextCreate(NULL, w, hgt, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+            CGContextSetRGBFillColor(g, 1, 1, 1, 1); CGContextFillRect(g, CGRectMake(0, 0, w, hgt));
+            [cv.layer renderInContext:g];
+            CGImageRef im = CGBitmapContextCreateImage(g);
+            NSData *png = [[[NSBitmapImageRep alloc] initWithCGImage:im] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            CGImageRelease(im); CGContextRelease(g); CGColorSpaceRelease(cs);
+            return reply(@{ @"written": @([png writeToFile:req[@"path"] atomically:YES]), @"boxFlipped": @(cv.layer.sublayers.firstObject.geometryFlipped), @"handFlipped": @(hand.contentsAreFlipped) }, nil);
+        }
+        // cacheDisplay draws the AppKit views but not the cursor's plain layers; those come next.
+        NSBitmapImageRep *rep = [pane bitmapImageRepForCachingDisplayInRect:pane.bounds];
+        [pane cacheDisplayInRect:pane.bounds toBitmapImageRep:rep];
+        NSImage *img = [[NSImage alloc] initWithSize:pane.bounds.size];
+        [img lockFocusFlipped:YES];
+        [NSColor.whiteColor setFill]; NSRectFill(pane.bounds);
+        // background: a page image (a CDP screenshot) for the web area, which Chromium draws outside AppKit.
+        NSImage *bg = [req[@"background"] isKindOfClass:NSString.class] ? [[NSImage alloc] initWithContentsOfFile:req[@"background"]] : nil;
+        [rep drawInRect:pane.bounds fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+        if (bg) [bg drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+        if (cv) {
+            // The presentation tree: the cursor as Core Animation shows it now, mid-flight included.
+            CGContextRef g = NSGraphicsContext.currentContext.CGContext;
+            CGContextSaveGState(g);
+            CGContextTranslateCTM(g, rect.origin.x, rect.origin.y + rect.size.height); CGContextScaleCTM(g, 1, -1);
+            [(cv.layer.presentationLayer ?: cv.layer) renderInContext:g];
+            CGContextRestoreGState(g);
+        }
+        [img unlockFocus];
+        NSString *path = req[@"path"];
+        if (![path hasPrefix:@"/private/tmp/"]) return reply(nil, @"path must be under /private/tmp");
+        NSData *png = [[NSBitmapImageRep imageRepWithData:img.TIFFRepresentation] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        return reply(@{ @"written": @([png writeToFile:path atomically:YES]), @"pane": NSStringFromRect(pane.bounds), @"web": NSStringFromRect(rect), @"cursor": hand ? NSStringFromPoint(pos) : @"none",
+                        @"hitTest": cv ? NSStringFromClass([cv hitTest:NSMakePoint(pos.x, pos.y)].class ?: NSNull.class) : @"" }, nil);
+    }
     if ([cmd isEqualToString:@"tabstate"]) {
         if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"] && [req[@"set"] count]) return reply(nil, @"tabstate sets values only in the lab Dia; it reads anywhere");
         NSView *row = tab ? (DPTabRowByID(tab, NULL) ?: DPTabRow(tab)) : DPAllTabRows()[MIN((NSUInteger)[req[@"row"] intValue], DPAllTabRows().count - 1)];
