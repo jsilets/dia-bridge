@@ -1490,6 +1490,122 @@ static NSDictionary *DPAgentStatusSet(NSView *row, NSDictionary *set, NSString *
 }
 
 
+// Applies the signals at their source and, with push, publishes the matching row view-model fields now.
+// Dia's next recompute of the row derives the same values from the source.
+static NSDictionary *DPAgentStatusApply(NSView *row, NSDictionary *set, NSString *content, BOOL push, NSString **err) {
+    NSDictionary *r = DPAgentStatusSet(row, set, content, err);
+    if (!r || !push) return r;
+    NSMutableDictionary *v = [NSMutableDictionary dictionary];
+    for (NSString *k in @[ @"isAgentWorking", @"isWaitingForUser", @"doneStickerCount" ]) if (set[k]) v[k] = set[k];
+    if (set[@"isAgentUnread"]) v[@"isUnread"] = set[@"isAgentUnread"];
+    if (set[@"cursor"]) { v[@"browserUseCursorContentID"] = [set[@"cursor"] boolValue] && content ? content : [NSNull null]; v[@"showsBrowserUseHand"] = set[@"cursor"]; }
+    if (set[@"isWaitingForUser"] || set[@"waitingQuestion"]) {
+        BOOL waiting = set[@"isWaitingForUser"] ? [set[@"isWaitingForUser"] boolValue] : NO;
+        NSString *q = [set[@"waitingQuestion"] isKindOfClass:NSString.class] ? set[@"waitingQuestion"] : @"Waiting for you";
+        // The row line belongs to rowline when it keeps one for this tab.
+        NSString *tid = DPRowTabID(row);
+        if (!(tid && [DPRowLines[tid][@"text"] isKindOfClass:NSString.class])) { v[@"sidebarSubtitle"] = waiting ? q : [NSNull null]; v[@"isStatusText"] = @YES; }
+    }
+    NSString *e2 = nil; NSDictionary *pr = DPTabStateSet(row, v, &e2);
+    NSMutableDictionary *m = [r mutableCopy]; m[@"pushed"] = pr ? pr[@"changed"] : (e2 ?: @"failed");
+    return m;
+}
+
+// ---------- the agent's signals on a row, kept ----------
+// Dia changes the row's signals from its own sources: it clears the done check when the user opens
+// the tab (its unread logic), and it can recompute the others on select. The core keeps the wanted
+// signals per Dia tab id and checks twice a second. It reads the row's fields and applies the wanted
+// signals again only when they differ. An entry ends when every signal is off, or when the tab is gone.
+static NSMutableDictionary<NSString *, NSDictionary *> *DPSignalWants;  // Dia tab id -> {set, content}
+static NSTimer *DPSignalTimer;
+static NSArray<NSString *> *DPSignalKeys(void) { return @[ @"cursor", @"isAgentWorking", @"isWaitingForUser", @"waitingQuestion", @"isAgentUnread", @"doneStickerCount" ]; }
+static NSDictionary *DPSignalOff(void) { return @{ @"cursor": @NO, @"isAgentWorking": @NO, @"isWaitingForUser": @NO, @"waitingQuestion": [NSNull null], @"isAgentUnread": @NO, @"doneStickerCount": @0 }; }
+static void DPKeepSignals(NSString *tabID, NSDictionary *set, NSString *content, BOOL endWithGroup);
+static BOOL DPSignalsOff(NSDictionary *set) {
+    return ![set[@"cursor"] boolValue] && ![set[@"isAgentWorking"] boolValue] && ![set[@"isWaitingForUser"] boolValue] && ![set[@"isAgentUnread"] boolValue] && [set[@"doneStickerCount"] longValue] == 0;
+}
+// The row's shown signals: cursor (content id set), isAgentWorking, isWaitingForUser, doneStickerCount.
+static NSDictionary *DPRowSignalsNow(NSView *row) {
+    id cv = DPSwiftValue(row, @"coalescedContentView");
+    id subject = DPSwiftValue(DPSwiftValue(cv, @"viewModel"), @"stateSubject");
+    const void *meta = DPSwiftMetadata("5TabUI19TabContentViewModelC5StateV");
+    DPSubjectGet get = (DPSubjectGet)dlsym(RTLD_DEFAULT, "$s7Combine19CurrentValueSubjectC5valuexvg");
+    if (!subject || !meta || !get) return nil;
+    NSDictionary *f = DPSwiftStructFields(meta);
+    const void *optMeta = DPFieldTypeMeta(meta, @"browserUseCursorContentID"), *payMeta = optMeta ? ((const void **)optMeta)[2] : NULL;
+    size_t size = DPSwiftSize(meta);
+    if (!f[@"isAgentWorking"] || !f[@"isWaitingForUser"] || !f[@"doneStickerCount"] || !f[@"browserUseCursorContentID"] || !f[@"isTabSelected"] || !payMeta || size < 64 || size > 4096) return nil;
+    uint8_t *buf = calloc(1, size);
+    get(buf, (__bridge void *)subject);
+    unsigned tag = ((unsigned (*)(const void *, unsigned, const void *))DPVWT(payMeta, 6))(buf + [f[@"browserUseCursorContentID"][0] intValue], 1, payMeta);
+    NSDictionary *out = @{ @"cursor": @(tag == 0), @"isAgentWorking": @(buf[[f[@"isAgentWorking"][0] intValue]] != 0),
+                           @"isWaitingForUser": @(buf[[f[@"isWaitingForUser"][0] intValue]] != 0),
+                           @"doneStickerCount": @(*(long *)(buf + [f[@"doneStickerCount"][0] intValue])),
+                           @"isTabSelected": @(buf[[f[@"isTabSelected"][0] intValue]] != 0) };
+    ((void (*)(void *, const void *))DPVWT(meta, 1))(buf, meta);
+    free(buf);
+    return out;
+}
+// Dia's own selection of a row: its selection shape view is shown only on the selected row.
+static int DPRowShownSelected(NSView *v) {
+    if ([NSStringFromClass(v.class) hasSuffix:@"TabShapeView"]) return v.hidden ? 0 : 1;
+    for (NSView *sv in v.subviews) { int r = DPRowShownSelected(sv); if (r >= 0) return r; }
+    return -1;
+}
+// The row's isTabSelected flag: Dia's selection, but off while the done check is wanted.
+static void DPFixSelectedFlag(NSView *row, NSDictionary *now, BOOL doneWanted) {
+    int shown = DPRowShownSelected(row);
+    if (shown < 0 || !now) return;
+    BOOL want = shown == 1 && !doneWanted;
+    if ([now[@"isTabSelected"] boolValue] != want) { NSString *e = nil; DPTabStateSet(row, @{ @"isTabSelected": @(want) }, &e); }
+}
+static void DPSignalsTick(void) {
+    for (NSString *tabID in DPSignalWants.allKeys) {
+        NSDictionary *want = DPSignalWants[tabID], *set = want[@"set"];
+        NSView *row = DPTabRowByID(tabID, NULL);
+        if (!row) {
+            // Not drawn now: another space, a closed group, or a closed tab. A closed tab ends the entry.
+            if (!DPScriptTabByID(tabID)) [DPSignalWants removeObjectForKey:tabID];
+            continue;
+        }
+        if ([want[@"endWithGroup"] boolValue] && DPGroupDepth(row) == 0) { DPKeepSignals(tabID, DPSignalOff(), nil, NO); NSString *e = nil; DPAgentStatusApply(row, DPSignalOff(), [want[@"content"] isKindOfClass:NSString.class] ? want[@"content"] : nil, YES, &e); continue; }
+        NSDictionary *now = DPRowSignalsNow(row);
+        if (!now) continue;
+        BOOL same = [now[@"cursor"] boolValue] == [set[@"cursor"] boolValue] && [now[@"isAgentWorking"] boolValue] == [set[@"isAgentWorking"] boolValue]
+                 && [now[@"isWaitingForUser"] boolValue] == [set[@"isWaitingForUser"] boolValue] && [now[@"doneStickerCount"] longValue] == [set[@"doneStickerCount"] longValue];
+        // Dia draws no done check on the selected row. The row's own isTabSelected flag drives only that
+        // choice and the title's fade; the selection highlight comes from elsewhere. So while the done
+        // check is wanted, the row's flag stays off. Dia's selection itself does not change.
+        if (same) { DPFixSelectedFlag(row, now, [set[@"doneStickerCount"] longValue] > 0); continue; }
+        NSString *e = nil;
+        DPAgentStatusApply(row, set, [want[@"content"] isKindOfClass:NSString.class] ? want[@"content"] : nil, YES, &e);
+        want = [want mutableCopy]; ((NSMutableDictionary *)want)[@"reasserts"] = @([want[@"reasserts"] intValue] + 1); DPSignalWants[tabID] = want;
+    }
+    if (!DPSignalWants.count) { [DPSignalTimer invalidate]; DPSignalTimer = nil; }
+}
+static void DPKeepSignals(NSString *tabID, NSDictionary *set, NSString *content, BOOL endWithGroup) {
+    if (!tabID) return;
+    if (!DPSignalWants) DPSignalWants = [NSMutableDictionary dictionary];
+    NSMutableDictionary *full = [@{ @"cursor": @NO, @"isAgentWorking": @NO, @"isWaitingForUser": @NO, @"waitingQuestion": [NSNull null], @"isAgentUnread": @NO, @"doneStickerCount": @0 } mutableCopy];
+    [full addEntriesFromDictionary:DPSignalWants[tabID][@"set"] ?: @{}];
+    for (NSString *k in DPSignalKeys()) if (set[k]) full[k] = set[k];
+    if (![full[@"isWaitingForUser"] boolValue]) full[@"waitingQuestion"] = [NSNull null];
+    if (DPSignalsOff(full)) {
+        // Give the row back Dia's own selection flag, in case the done check turned it off.
+        NSView *row = DPSignalWants[tabID] ? DPTabRowByID(tabID, NULL) : nil;
+        if (row) DPFixSelectedFlag(row, DPRowSignalsNow(row), NO);
+        [DPSignalWants removeObjectForKey:tabID];
+        return;
+    }
+    NSString *c = [content isKindOfClass:NSString.class] ? content : DPSignalWants[tabID][@"content"];
+    // endWithGroup: the entry ends when the row leaves its group, such as when the user removes the agent group.
+    DPSignalWants[tabID] = @{ @"set": full, @"content": c ?: [NSNull null], @"endWithGroup": @(endWithGroup) };
+    if (!DPSignalTimer) {
+        DPSignalTimer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { DPSignalsTick(); }];
+        [NSRunLoop.mainRunLoop addTimer:DPSignalTimer forMode:NSRunLoopCommonModes];
+    }
+}
+
 static void DPLabViewTree(NSView *v, int depth, NSMutableArray *out) {
     if (out.count > 200) return;
     NSString *layerInfo = v.layer ? [NSString stringWithFormat:@" layer=%@ sub=%lu contents=%d", NSStringFromClass(v.layer.class), (unsigned long)v.layer.sublayers.count, v.layer.contents != nil] : @"";
@@ -2098,25 +2214,14 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         if (!row) return reply(nil, @"no row");
         NSString *err = nil;
         NSDictionary *set = req[@"set"] ?: @{};
-        NSDictionary *r = DPAgentStatusSet(row, set, req[@"content"], &err);
+        NSDictionary *r = DPAgentStatusApply(row, set, req[@"content"], [req[@"push"] boolValue], &err);
         if (!r) return reply(nil, err);
-        if ([req[@"push"] boolValue]) {
-            // Show the change now: publish the matching row view-model fields. Dia's next recompute
-            // of the row derives the same values from the source written above.
-            NSMutableDictionary *v = [NSMutableDictionary dictionary];
-            for (NSString *k in @[ @"isAgentWorking", @"isWaitingForUser", @"doneStickerCount" ]) if (set[k]) v[k] = set[k];
-            if (set[@"isAgentUnread"]) v[@"isUnread"] = set[@"isAgentUnread"];
-            if (set[@"cursor"]) { v[@"browserUseCursorContentID"] = [set[@"cursor"] boolValue] && req[@"content"] ? req[@"content"] : [NSNull null]; v[@"showsBrowserUseHand"] = set[@"cursor"]; }
-            if (set[@"isWaitingForUser"] || set[@"waitingQuestion"]) {
-                BOOL waiting = set[@"isWaitingForUser"] ? [set[@"isWaitingForUser"] boolValue] : NO;
-                NSString *q = [set[@"waitingQuestion"] isKindOfClass:NSString.class] ? set[@"waitingQuestion"] : @"Waiting for you";
-                v[@"sidebarSubtitle"] = waiting ? q : [NSNull null]; v[@"isStatusText"] = @YES;
-            }
-            NSString *e2 = nil; NSDictionary *pr = DPTabStateSet(row, v, &e2);
-            NSMutableDictionary *m = [r mutableCopy]; m[@"pushed"] = pr ? pr[@"changed"] : (e2 ?: @"failed"); r = m;
-        }
+        // keep: hold the signals on the row through Dia's own changes, such as its unread logic on select.
+        if ([req[@"keep"] boolValue]) { NSString *tid = DPRowTabID(row) ?: tab; DPKeepSignals(tid, set, req[@"content"], [req[@"endWithGroup"] boolValue]); NSMutableDictionary *m = [r mutableCopy]; m[@"kept"] = DPSignalWants[tid] ?: [NSNull null]; r = m; }
         return reply(r, nil);
     }
+    // The signals the core keeps on rows, by Dia tab id: {set, content, reasserts}.
+    if ([cmd isEqualToString:@"keptsignals"]) return reply(DPSignalWants ?: @{}, nil);
     if ([cmd isEqualToString:@"tabstate"]) {
         if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"] && [req[@"set"] count]) return reply(nil, @"tabstate sets values only in the lab Dia; it reads anywhere");
         NSView *row = tab ? (DPTabRowByID(tab, NULL) ?: DPTabRow(tab)) : DPAllTabRows()[MIN((NSUInteger)[req[@"row"] intValue], DPAllTabRows().count - 1)];
@@ -2232,7 +2337,11 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         DPLabQuiet = YES;
         NSMutableArray *hid = [NSMutableArray array];
         for (NSWindow *w in NSApp.windows) if (DPIsKind(w, DPDiaWindow)) { DPHide(w); [hid addObject:@(w.windowNumber)]; }
-        return reply(@{ @"hidden": hid }, nil);
+        // A lab started with `open -j` is a hidden app, and Dia then lists no windows. Unhide it
+        // without activation: every window is already at alpha 0 and deaf to the mouse.
+        BOOL wasHidden = NSApp.isHidden;
+        if (wasHidden && [req[@"unhide"] boolValue]) [NSApp unhideWithoutActivation];
+        return reply(@{ @"hidden": hid, @"appWasHidden": @(wasHidden) }, nil);
     }
     // Diagnostic: the Swift fields and ivars of the scripting tab, space and window objects for a tab id.
     if ([cmd isEqualToString:@"scriptfields"]) {
