@@ -2,7 +2,8 @@
 # wake-hidden TAB_ID: loads a sleeping Recents tab of a hidden space in place, in the lab2 Dia, with Dia's own calls.
 # 1. bgtab: WindowTabUtilities._createTab with .loadInBackground and the tab's URL, in the same space.
 #    Dia makes a content pane controller for the new pane and loads the page, with the space hidden.
-# 2. movecontent: TabStoreUtilities._moveContent puts that loaded pane into the sleeping tab. Dia removes the empty tab.
+# 2. movecontent: TabStoreUtilities._moveContent puts that loaded pane into the sleeping tab. In the same main-queue
+#    turn, WindowTabUtilities._closeTabs closes the emptied carrier tab, so Dia updates the space's selection.
 # 3. closepanes: WindowTabUtilities._closeContentPanes closes the old sleeping pane (.preserve keeps the tab).
 # The tab keeps its id and its row. Prints each step.
 import json, subprocess, sys, time
@@ -27,7 +28,9 @@ old = [p['pane'] for p in before['panes']]
 bg = h({'cmd': 'bgtab', 'ctl': ctl, 'space': space['space'], 'url': url, 'index': idx + 1})
 print('bgtab', json.dumps(bg))
 time.sleep(3)
-print('movecontent', json.dumps(h({'cmd': 'movecontent', 'ctl': ctl, 'pane': bg['pane'], 'tab': tab, 'index': 0})))
+mv = {'cmd': 'movecontent', 'ctl': ctl, 'pane': bg['pane'], 'tab': tab, 'index': 0}
+if '--keep-carrier' not in sys.argv: mv['closeTab'] = bg['tab']  # close the emptied carrier tab through WindowTabUtilities, in the same turn
+print('movecontent', json.dumps(h(mv)))
 time.sleep(1)
 print('closepanes', json.dumps(h({'cmd': 'closepanes', 'ctl': ctl, 'panes': old, 'behavior': 0, 'source': 4})))
 time.sleep(2)

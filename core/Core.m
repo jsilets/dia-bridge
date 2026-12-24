@@ -11,6 +11,8 @@
 #include <os/log.h>
 // A lab copy of Dia: bundle id company.thebrowser.dia.lab or .lab2 (a second, separate lab).
 static BOOL DPIsLab(void) { NSString *b = NSBundle.mainBundle.bundleIdentifier; return [b hasSuffix:@".lab"] || [b hasSuffix:@".lab2"]; }
+// The tab-store commands use Dia 1.63 layouts (closure offsets, struct sizes, enum tags). They refuse other versions.
+static BOOL DPIsDia163(void) { NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]; return [v isEqualToString:@"1.63"] || [v hasPrefix:@"1.63."]; }
 
 static NSString *const DPCoreVersionString = @"0.8.0";
 
@@ -2682,6 +2684,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // content pane id, the url, and no TabSessionID. Old references in the copy are leaked on purpose (lab only).
     if ([cmd isEqualToString:@"createtab"]) {
         if (!DPIsLab()) return reply(nil, @"createtab works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"createtab needs Dia 1.63");
         id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
         for (id q in [sw valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) prof = q;
         Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;  // SpaceID wraps a String
@@ -2749,6 +2752,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // .loadInBackground and a location in a space ("space" name, "ctl" controller index, "url", "index").
     if ([cmd isEqualToString:@"bgtab"]) {
         if (!DPIsLab()) return reply(nil, @"bgtab works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"bgtab needs Dia 1.63");
         id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
         for (id q in [sw valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) prof = q;
         Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;
@@ -2812,6 +2816,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // 336 _selectTab, 672 _revealTabInCompactGroup. {"ctl", "at": offset, "tab"}
     if ([cmd isEqualToString:@"wtutab"]) {
         if (!DPIsLab()) return reply(nil, @"wtutab works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"wtutab needs Dia 1.63");
         int at = [req[@"at"] intValue];
         if (at != 256 && at != 336 && at != 672) return reply(nil, @"offset not allowed");
         NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
@@ -2826,6 +2831,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Identifier<TabModel> has the layout of String, so the set uses _ContiguousArrayStorage<String>. {"ctl", "tabs"}
     if ([cmd isEqualToString:@"closeuncontained"]) {
         if (!DPIsLab()) return reply(nil, @"closeuncontained works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"closeuncontained needs Dia 1.63");
         NSArray *tabs = req[@"tabs"];
         const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCySSG");
         if (!tabs.count || tabs.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 tabs");
@@ -2844,6 +2850,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // {"ctl", "panes": [ids], "behavior": 0 preserve .. 4, "source": 4 programmatic}
     if ([cmd isEqualToString:@"closepanes"]) {
         if (!DPIsLab()) return reply(nil, @"closepanes works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"closepanes needs Dia 1.63");
         NSArray *panes = req[@"panes"];
         const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy17ContentPaneModels13ContentPaneIDVG");
         if (!panes.count || panes.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 panes");
@@ -2864,6 +2871,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // only typed fields, never probes words as objects. {"ctl", "tab"}
     if ([cmd isEqualToString:@"tabpanes"]) {
         if (!DPIsLab()) return reply(nil, @"tabpanes works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"tabpanes needs Dia 1.63");
         id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
         Ivar qv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
         if (!qv || !req[@"tab"]) return reply(nil, @"no controller or tab");
@@ -2892,6 +2900,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // into a tab. {"pane", "tab", "index", "end": true for .fromEnd}
     if ([cmd isEqualToString:@"movecontent"]) {
         if (!DPIsLab()) return reply(nil, @"movecontent works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"movecontent needs Dia 1.63");
         id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
         Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
         if (!sv || !req[@"pane"] || !req[@"tab"]) return reply(nil, @"no controller, pane or tab");
@@ -2899,7 +2908,30 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         DPSwiftStr p = DPSwiftString(req[@"pane"]), t = DPSwiftString(req[@"tab"]);
         typedef BOOL (*MoveFn)(uint64_t, uint64_t, uint64_t, uint64_t, int64_t, uint8_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
         BOOL ok = ((MoveFn)DPLabWord(st + 128))(p.a, p.b, t.a, t.b, [req[@"index"] longValue], [req[@"end"] boolValue] ? 1 : 0, (void *)DPLabWord(st + 136));
-        return reply(@{ @"moved": @(ok) }, nil);
+        NSMutableDictionary *out = [@{ @"moved": @(ok) } mutableCopy];
+        if (req[@"closeTab"]) {  // then, in the same main-queue turn, close the emptied tab through WindowTabUtilities._closeTabs
+            Ivar qv = class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities");
+            uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(qv);
+            typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+            uint8_t model[1024] = { 0 };
+            DPSwiftStr ct = DPSwiftString(req[@"closeTab"]);
+            ((TabFn)DPLabWord(q + 144))(model, ct.a, ct.b, (void *)DPLabWord(q + 152));
+            out[@"closeTabStillInStore"] = @(DPLabWord(model + 8) != 0);
+            NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+            const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCySSG");
+            if (!utils || !arrMeta) return reply(nil, uerr ?: @"no array type");
+            void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
+            uint8_t *arr = alloc(arrMeta, 48, 7);
+            *(uint64_t *)(arr + 16) = 1; *(uint64_t *)(arr + 24) = 2;
+            DPSwiftStr ct2 = DPSwiftString(req[@"closeTab"]); memcpy(arr + 32, &ct2, 16);
+            DPSwiftStr reason = DPSwiftString(@"lab");
+            typedef void (*CloseTabsFn)(void *, void *, uint8_t, uint8_t, uint8_t, uint64_t, uint64_t, uint8_t, void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+            // (tabs, behavior, false, false, reason, scope nil = 2, completion nil)
+            ((CloseTabsFn)DPLabWord(utils + 160))(NULL, arr, req[@"behavior"] ? [req[@"behavior"] unsignedCharValue] : 2, 0, 0, reason.a, reason.b, 2, NULL, NULL, (void *)DPLabWord(utils + 168));
+            free(utils);
+            out[@"closedTab"] = req[@"closeTab"];
+        }
+        return reply(out, nil);
     }
     // Test-lab diagnostic: the cases of an enum type, payload cases first, with payload types.
     // {"type": mangled name, "path": [field names from a struct type]}.
