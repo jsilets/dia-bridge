@@ -31,6 +31,7 @@ Status: early. The tab, page and handoff tools pass tests against a fake extensi
 - Dia 1.63 draws the sidebar as one flat collection view. An open group is one tall cell, and its tabs are cells laid over it. Only rows on screen have views.
 - Dia builds a group's menu in `rightMouseDown:` and shows it at once. A tab row's `rightMouseDown:` shows a real menu through AppKit's own path, so the core never sends one to a tab row.
 - A menu item holds its menu weakly. The menu must stay alive while the item runs, or the run does nothing.
+- SwiftUI builds the accessibility elements of a hosting view only when the view's `accessibilityEnabled` flag is on. An outside accessibility client turns it on. In a freshly launched Dia the icon picker has no buttons for the core to find. The core sets the flag on the picker's own hosting views, so no outside client is necessary.
 - `chrome.tabGroups` is flat. It cannot nest groups or set an icon ("Unexpected property: 'icon'").
 
 ## Set up
@@ -51,7 +52,7 @@ codex mcp add dia-bridge -- bun /path/to/dia-bridge/server/mcp.ts
 gemini mcp add dia-bridge bun /path/to/dia-bridge/server/mcp.ts
 ```
 
-The agent's name comes from the MCP client. Set `DIA_BRIDGE_AGENT` to change it. Each agent gets its own group, for example "Claude · working".
+The agent's name comes from the MCP client. Set `DIA_BRIDGE_AGENT` to change it. Each agent gets its own group, named after the agent: "Claude", "Codex", "Gemini", "Cursor" or "GPT".
 
 Or use the CLI:
 
@@ -73,13 +74,71 @@ bun server/cli.ts click --tabId 123 --ref e5
 | `work_on_tab`, `finish` | Mark one of your tabs as in use, then put it back where it was. In your group, the agent makes a nested group. It never edits your group. |
 | `navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `read_text`, `evaluate`, `wait_for`, `screenshot` | Read and use a page by element refs (`e5`), in a background tab. |
 | `handoff`, `handoff_wait` | Ask you to do a step only you can do (CAPTCHA, 2FA). |
-| `sidebar`, `sidebar_menu`, `group_icon` | Sidebar control through AgentHost. |
+| `sidebar`, `sidebar_menu`, `group_icon`, `group_icon_names` | Sidebar control through AgentHost. `group_icon_names` lists the icon names that `group_icon` accepts. |
 
 The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. If the repo sits under `~/Documents`, macOS can ask once for Documents access for `bun`.
 
-## Stop button
+## The toolbar logo
 
-Dia shows a debug bar while an agent works. Click **OK** on it to stop all agents. Agents stay stopped until you run `bun server/cli.ts resume`.
+The dia-bridge logo in Dia's toolbar is a hexagon with three dots. It shows what agents do:
+
+| State | Logo |
+|---|---|
+| No agent works | Grey and still. |
+| Agents work | Violet. The dots turn. The badge shows the number of agents when there is more than one. |
+| An agent needs you | Amber. It pulses and shows "!". |
+| Work ends | A green check for 2 seconds, then grey. |
+
+The daemon sends the state to the extension, and the extension draws each frame.
+
+## Agent marks on agent groups
+
+A group named "Claude", "Codex", "GPT" or "Gemini" shows that agent's mark in place of its icon. The core trims the transparent margin of each asset, so the mark fills the icon box like Dia's own icons. The marks are Dia's own image assets: the Claude and Gemini marks keep their colors, and the OpenAI mark (Codex, GPT) takes the group's tint. The core draws the mark in each group header and draws it again whenever Dia lays out the group. A group with another name keeps Dia's own icon.
+
+## The line under the tab title
+
+Every agent tab has one short line that says what the agent does there. Each action sets it:
+
+| Action | Line |
+|---|---|
+| `navigate` | Opening example.com |
+| `snapshot` | Reading example.com |
+| `click` | Clicking "Form Authentication" |
+| `type` | Typing in "Username" |
+| any action with `intent` | the agent's own words, such as "Checking the vendor portal" |
+| a step for the user | Needs your password |
+
+The agent can pass `intent` on `navigate`, `snapshot`, `click` and `type`. Without it, dia-bridge writes the line from the action, so the line never goes stale. `status` returns the lines, and Dia shows each one as the second line of the agent's tab row. Dia builds that line only from its own sources and clears it when it redraws the row, so the core keeps the wanted line per tab and sets it again within half a second (`rowline`). A line for a row that is not drawn (another space) stays for 10 minutes. `finish` and 2 minutes without an action clear it.
+
+## Dia's own agent signals on the tab row
+
+Dia has built-in agent signals on tab rows, made for its own agents. dia-bridge turns them on for any agent:
+
+| When | Row shows |
+|---|---|
+| The agent acts in the tab | a hand cursor |
+| The agent holds the tab between actions (from 2.5 s after its last action, for up to 2 minutes) | a "•••" pill |
+| The tab needs the user | a blue dot and an italic line, such as "Needs your password" |
+| The agent finishes the tab (`finish`) | a blue check, until the user opens the tab |
+
+The core command `agentstatus` writes these values in `TabUI.TabStatusController`, the place where Dia computes the row, so they survive every redraw. It finds field offsets at run time from Swift metadata. If a Dia update renames those types, it returns an error and writes nothing. The bridge finds the row by Dia's own tab id, so a changing page title does not lose it.
+
+## Needs you
+
+dia-bridge decides when a tab needs the user. The agent does not have to remember to ask. After `navigate`, `click`, and `type` with `submit`, the bridge checks the page for a password field, a one-time code field, card fields, or a captcha. When it finds one:
+
+- The tab's line changes to "Needs your password" (or code, card details, captcha), and it stays until the step is done.
+- macOS shows a notification.
+- The action returns `needsUser`, and every later action on that tab fails with the same message. The message tells the agent to say in its chat what it needs, then to call `wait_for_user`.
+- `type` never types into a password, one-time code, or card field.
+
+The bridge checks the page again every 1.5 seconds. When the step is gone, the line changes to "Continuing", and `wait_for_user` returns.
+
+## No debug bar
+
+The AgentHost tweak starts Dia with `--silent-debugger-extension-api`, so Dia shows no "started debugging this browser" bar. The logo and the agent groups show agent work instead. The tweak also adds `--enable-applescript-javascript`. Relaunch Dia once after `scripts/install-tweak` to apply both flags.
+
+Do not reload the extension with `chrome.runtime.reload()`. Dia then treats it as a plain unpacked extension and turns it off, because developer mode is off. Relaunch Dia to load new extension files.
 
 ## Test
 
@@ -103,7 +162,7 @@ How `open_in_space` works:
 
 1. `space_tabs` reads the scripting model. It gives each tab's Dia id, space and url. Titles come only when asked.
 2. With `diaTabId`, the agent gets your own tab. A loaded tab is used in place, by a unique url match. A sleeping tab in a space that your window does not show fails with "that tab is asleep". Dia loads a tab only when a window shows it.
-3. With `space` and `url`, the agent makes a new tab in its "· working" group. This works only in the space that your window shows. For another space it fails.
+3. With `space` and `url`, the agent makes a new tab in its own agent group. This works only in the space that your window shows. For another space it fails.
 4. With `background`, the page opens in the hidden agent window instead. That window is a real Dia window, kept at alpha 0, behind all windows, and deaf to the mouse. Pinned tabs and favorites show in it too, so an agent can load one there, and your click takes over the live page.
 
 The earlier "covered switch" showed the other space under a still picture of your window. It is off, because it is a screen trick and not a real load. The code stays behind `allowCoveredSwitch` for tests only.

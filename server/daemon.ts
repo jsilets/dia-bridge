@@ -180,7 +180,7 @@ Bun.serve({
     message(ws, raw) {
       const msg = JSON.parse(String(raw));
       const c: Conn = (ws as any).conn;
-      if (msg.event === "hello") { c.version = msg.version ?? "0"; c.id = msg.id ?? ""; return; }
+      if (msg.event === "hello") { c.version = msg.version ?? "0"; c.id = msg.id ?? ""; sendUi(c); return; }
       if (msg.event) { onExtEvent(msg); return; }
       const p = pending.get(msg.id);
       if (!p) return;
@@ -204,6 +204,29 @@ setInterval(async () => {
     c.ws.send(JSON.stringify({ id, cmd: "version" }));
   }
 }, 2000);
+
+// ---------- toolbar logo ----------
+// Every extension connection draws the logo from this state: idle, working (with an agent count),
+// need (a handoff waits for the user) or done (work just ended; the extension shows it for 2 s).
+let ui = { mode: "idle", count: 0 };
+function uiState(prev: string) {
+  const agents = new Set([...state.work.values()].map(w => w.agent));
+  const need = [...state.handoffs.values()].some(h => !h.done) || state.needs.size > 0;
+  if (need) return { mode: "need", count: agents.size };
+  if (agents.size && !state.stopped) return { mode: "working", count: agents.size };
+  return { mode: prev === "working" || prev === "need" ? "done" : "idle", count: 0 };
+}
+function sendUi(c: Conn) {
+  if (c.version.startsWith("0") || c.version === "1.0.0") return;
+  send(c, "ui", ui, 3000).catch(() => {});
+}
+setInterval(() => {
+  const next = uiState(ui.mode);
+  if (next.mode === ui.mode && next.count === ui.count) return;
+  ui = next;
+  for (const c of conns) sendUi(c);
+  if (ui.mode === "done") ui = { mode: "idle", count: 0 }; // the extension times the check itself
+}, 300);
 
 // ---------- client socket ----------
 // Bun's socket.write sends only what fits now and returns the byte count, so keep the rest

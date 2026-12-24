@@ -224,8 +224,10 @@ static void DPInstallExecGate(void) {
     if (m) DPOrigExecJS = method_setImplementation(m, (IMP)DPExecJSGate);
 }
 
+static void DPInstallAgentLogos(void);
 __attribute__((visibility("default"))) NSString *DPCoreInit(const DPHostAPI *api) {
     DPAPI = *api;
+    dispatch_async(dispatch_get_main_queue(), ^{ DPInstallAgentLogos(); });
     DPInstallPopoverHook();
     DPInstallWindowHooks();
     DPInstallExecGate();
@@ -779,8 +781,28 @@ static void DPNest(NSString *tab, DPReplyBlock reply) {
     });
 }
 
-// Sets or clears the icon of the group that holds `tab`. The picker opens hidden, gets one press, and closes.
-static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply) {
+// SwiftUI builds the accessibility elements of an NSHostingView only when its accessibilityEnabled
+// flag is on. The flag stays off until an outside accessibility client, such as VoiceOver or an
+// AX tool, asks the app. In a fresh Dia the icon picker therefore has no buttons to find
+// (measured 2026-12-24: AXPopover > AXGroup and nothing more). The core turns the flag on for the
+// picker's own hosting views only. The property is Swift, so the core calls its setter by symbol.
+typedef void (*DPSwiftBoolSetter)(bool value, void *view __attribute__((swift_context))) __attribute__((swiftcall));
+static void DPEnableHostingAX(NSView *view, int depth) {
+    static DPSwiftBoolSetter set;
+    if (!set) set = (DPSwiftBoolSetter)dlsym(RTLD_DEFAULT, "$s7SwiftUI13NSHostingViewC20accessibilityEnabledSbvsTj");
+    if (!set || !view || depth > 16) return;
+    for (Class c = view.class; c; c = class_getSuperclass(c))
+        if (strstr(class_getName(c), "NSHostingView")) { set(true, (__bridge void *)view); break; }
+    for (NSView *kid in view.subviews) DPEnableHostingAX(kid, depth + 1);
+}
+
+static BOOL DPAXIsButton(id el, NSString *label) {
+    return [DPAXRole(el) isEqualToString:NSAccessibilityButtonRole] && (!label || [DPAXLabel(el) isEqualToString:label]);
+}
+
+// Opens the icon picker of the group that holds `tab`, hidden, and gives it to `body` with a block that
+// closes it and replies. The picker is never visible and the window keeps its first responder.
+static void DPWithIconPicker(NSString *tab, DPReplyBlock reply, void (^body)(NSWindow *picker, DPReplyBlock close)) {
     NSString *error = nil;
     NSMenuItem *item = DPItemFor(@"group", tab, @"Add Icon…|Change Icon…", &error);
     if (!item) return reply(nil, error);
@@ -791,31 +813,202 @@ static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply
     __block NSWindow *picker = nil;
     DPPoll(1.5, ^BOOL { picker = DPVisiblePopover(); if (picker) picker.alphaValue = 0; return picker != nil; }, ^(BOOL opened) {
         if (!opened) { DPIconInProgress = NO; DPRestoreFocus(window, before); return reply(nil, @"the icon picker did not open"); }
-        void (^close)(NSString *, NSString *) = ^(NSString *result, NSString *err) {
+        DPEnableHostingAX(picker.contentView.superview ?: picker.contentView, 0);
+        body(picker, ^(id result, NSString *err) {
             DPIconInProgress = NO;
             id pop = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityPopoverRole]; });
             if (!(pop && [pop respondsToSelector:@selector(accessibilityPerformCancel)] && [pop accessibilityPerformCancel])) [picker orderOut:nil];
             DPRestoreFocus(window, before);
-            reply(result ? @{ @"icon": result } : nil, err);
-        };
-        BOOL (^isButton)(id, NSString *) = ^BOOL(id el, NSString *label) {
-            return [DPAXRole(el) isEqualToString:NSAccessibilityButtonRole] && [DPAXLabel(el) isEqualToString:label];
-        };
-        if (clear) {
-            id trash = DPAXFind(picker, ^BOOL(id el) { return isButton(el, @""); });
-            if (!trash) return close(nil, @"no clear button: the group has no icon");
-            [trash accessibilityPerformPress];
-            return dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(@"cleared", nil); });
-        }
-        id tabRadio = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityRadioButtonRole] && [DPAXLabel(el) isEqualToString:@"Icon"]; });
-        if (tabRadio) [tabRadio accessibilityPerformPress];
-        __block id button = nil;
-        DPPoll(1.0, ^BOOL { button = DPAXFind(picker, ^BOOL(id el) { return isButton(el, icon); }); return button != nil; }, ^(BOOL found) {
-            if (!found) return close(nil, [NSString stringWithFormat:@"no icon named %@", icon]);
-            [button accessibilityPerformPress];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(icon, nil); });
+            reply(result, err);
         });
     });
+}
+
+// Presses the picker's "Icon" tab, so its buttons are the named icons and not the emoji.
+static void DPShowIconTab(NSWindow *picker) {
+    id tabRadio = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityRadioButtonRole] && [DPAXLabel(el) isEqualToString:@"Icon"]; });
+    if (tabRadio) [tabRadio accessibilityPerformPress];
+}
+
+// Sets or clears the icon of the group that holds `tab`. The picker opens hidden, gets one press, and closes.
+static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply) {
+    DPWithIconPicker(tab, reply, ^(NSWindow *picker, DPReplyBlock close) {
+        if (clear) {
+            __block id trash = nil;
+            return DPPoll(1.0, ^BOOL { trash = DPAXFind(picker, ^BOOL(id el) { return DPAXIsButton(el, @""); }); return trash != nil; }, ^(BOOL found) {
+                if (!found) return close(nil, @"no clear button: the group has no icon");
+                [trash accessibilityPerformPress];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(@{ @"icon": @"cleared" }, nil); });
+            });
+        }
+        DPShowIconTab(picker);
+        __block id button = nil;
+        DPPoll(1.0, ^BOOL { button = DPAXFind(picker, ^BOOL(id el) { return DPAXIsButton(el, icon); }); return button != nil; }, ^(BOOL found) {
+            if (!found) return close(nil, [NSString stringWithFormat:@"no icon named %@", icon]);
+            [button accessibilityPerformPress];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(@{ @"icon": icon }, nil); });
+        });
+    });
+}
+
+// Lists the names of the icons in the picker's "Icon" tab. The picker opens hidden and closes with no change.
+static void DPIconNames(NSString *tab, DPReplyBlock reply) {
+    DPWithIconPicker(tab, reply, ^(NSWindow *picker, DPReplyBlock close) {
+        DPShowIconTab(picker);
+        __block NSArray *names = @[];
+        __block NSUInteger lastCount = NSNotFound;
+        // Done when the list has names and is the same size twice in a row.
+        DPPoll(1.5, ^BOOL {
+            NSMutableOrderedSet *found = [NSMutableOrderedSet orderedSet];
+            DPAXWalk(picker, 0, ^BOOL(id el) {
+                NSString *label = DPAXLabel(el);
+                if (DPAXIsButton(el, nil) && label.length) [found addObject:label];
+                return found.count > 5000;
+            });
+            BOOL stable = found.count && found.count == lastCount;
+            lastCount = found.count;
+            names = found.array;
+            return stable;
+        }, ^(BOOL ok) {
+            if (!names.count) return close(nil, @"the icon picker has no named icons");
+            close(@{ @"count": @(names.count), @"names": names }, nil);
+        });
+    });
+}
+
+#pragma mark - Agent logos on agent groups
+
+// A group named after an agent ("Claude", "Codex", "GPT", "Gemini") shows that agent's mark in place
+// of its icon. The marks are Dia's own assets. The OpenAI mark is a template, so Dia tints it.
+// The part of an image that is not transparent, in the image's own points.
+static NSRect DPOpaqueBounds(NSImage *img) {
+    NSInteger w = 256, h = (NSInteger)MAX(1, 256 * img.size.height / MAX(img.size.width, 1));
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    [img drawInRect:NSMakeRect(0, 0, w, h)];
+    [NSGraphicsContext restoreGraphicsState];
+    NSInteger x0 = w, y0 = h, x1 = -1, y1 = -1;
+    unsigned char *px = rep.bitmapData; NSInteger bpr = rep.bytesPerRow;
+    for (NSInteger y = 0; y < h; y++) for (NSInteger x = 0; x < w; x++)
+        if (px[y * bpr + x * 4 + 3] > 24) { x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y); }
+    if (x1 < 0) return NSMakeRect(0, 0, img.size.width, img.size.height);
+    CGFloat sx = img.size.width / w, sy = img.size.height / h;
+    // Bitmap rows run top down; image points run bottom up.
+    return NSMakeRect(x0 * sx, (h - 1 - y1) * sy, (x1 - x0 + 1) * sx, (y1 - y0 + 1) * sy);
+}
+
+static char DPAgentLogoKey, DPAgentOrigKey;
+static BOOL DPIsAgentLogo(NSImage *img) { return img && objc_getAssociatedObject(img, &DPAgentLogoKey) != nil; }
+static NSImage *DPAgentLogo(NSString *title) {
+    static NSMutableDictionary<NSString *, id> *cache;
+    if (!cache) cache = [NSMutableDictionary dictionary];
+    if (!title.length) return nil;
+    // Bundle, asset, and whether Dia tints it. Claude and Gemini keep their brand colors.
+    NSDictionary *map = @{ @"Claude": @[ @"ARCClients_BaseAssets", @"ClaudeIcon", @NO ],
+                           @"Codex": @[ @"BoostBrowser_TabUI", @"CodingCodex", @YES ],
+                           @"GPT": @[ @"BoostBrowser_TabUI", @"CodingCodex", @YES ],
+                           @"Gemini": @[ @"BoostBrowser_SupertabFrontend", @"GeminiIcon", @NO ] };
+    NSArray *where = map[title];
+    if (!where) return nil;
+    id hit = cache[title];
+    if (hit) return hit == NSNull.null ? nil : hit;
+    NSString *path = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:[where[0] stringByAppendingString:@".bundle"]];
+    NSImage *src = [[NSBundle bundleWithPath:path] imageForResource:where[1]];
+    NSImage *img = nil;
+    if (src) {
+        // Trim the asset's transparent margin, then fill the 14 x 14 icon box, as Dia's own symbols do.
+        NSRect from = DPOpaqueBounds(src);
+        img = [NSImage imageWithSize:NSMakeSize(14, 14) flipped:NO drawingHandler:^BOOL(NSRect r) {
+            CGFloat k = MIN(NSWidth(r) / NSWidth(from), NSHeight(r) / NSHeight(from));
+            NSSize sz = NSMakeSize(NSWidth(from) * k, NSHeight(from) * k);
+            NSRect to = NSMakeRect(NSMidX(r) - sz.width / 2, NSMidY(r) - sz.height / 2, sz.width, sz.height);
+            [src drawInRect:to fromRect:from operation:NSCompositingOperationSourceOver fraction:1];
+            return YES;
+        }];
+        img.template = [where[2] boolValue];
+        objc_setAssociatedObject(img, &DPAgentLogoKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+    cache[title] = img ?: NSNull.null;
+    return img;
+}
+
+static NSString *DPLabelText(NSView *v) {
+    if ([v respondsToSelector:@selector(stringValue)]) { NSString *t = [(id)v stringValue]; if (t.length) return t; }
+    NSString *t = [v accessibilityLabel] ?: [v accessibilityValue];
+    if ([t isKindOfClass:NSString.class] && t.length) return t;
+    for (NSView *k in v.subviews) { NSString *k2 = DPLabelText(k); if (k2.length) return k2; }
+    return nil;
+}
+
+// The group title next to a group icon view: the label in the same header row.
+static NSString *DPGroupTitleNear(NSView *iconView) {
+    NSView *header = iconView.superview.superview;
+    for (NSView *v in header.subviews)
+        if ([NSStringFromClass(v.class) containsString:@"TruncatingLabel"]) return DPLabelText(v);
+    return nil;
+}
+
+static void DPAgentIcon_setImage(NSImageView *self, SEL _cmd, NSImage *img) {
+    // Keep Dia's own icon, so a group that stops being an agent group gets it back.
+    if (img && !DPIsAgentLogo(img)) objc_setAssociatedObject(self, &DPAgentOrigKey, img, OBJC_ASSOCIATION_RETAIN);
+    if (DPIsAgentLogo(img)) img = objc_getAssociatedObject(self, &DPAgentOrigKey);
+    NSImage *logo = DPAgentLogo(DPGroupTitleNear(self));
+    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+    ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, _cmd, logo ?: img);
+}
+
+// The icon view of a group header: the visible image view in the 16 x 16 box at the start of the header.
+static NSImageView *DPGroupIconView(NSView *cell) {
+    NSView *found = DPFindView(cell, ^BOOL(NSView *v) {
+        return [v isKindOfClass:NSImageView.class] && !v.isHidden && NSWidth(v.frame) <= 16 && NSWidth(v.superview.frame) == 16 && NSHeight(v.superview.frame) == 16;
+    });
+    return (NSImageView *)found;
+}
+
+static void DPApplyAgentLogo(NSView *cell) {
+    NSImageView *iv = DPGroupIconView(cell);
+    if (!iv) return;
+    Class base = object_getClass(iv);
+    if (![NSStringFromClass(base) hasPrefix:@"DPAgentIcon_"]) {
+        NSString *name = [@"DPAgentIcon_" stringByAppendingString:NSStringFromClass(base)];
+        Class sub = objc_getClass(name.UTF8String);
+        if (!sub) { sub = objc_allocateClassPair(base, name.UTF8String, 0); objc_registerClassPair(sub); }
+        class_replaceMethod(sub, @selector(setImage:), (IMP)DPAgentIcon_setImage, "v@:@");
+        object_setClass(iv, sub);
+    } else {
+        class_replaceMethod(base, @selector(setImage:), (IMP)DPAgentIcon_setImage, "v@:@");
+    }
+    [iv setImage:iv.image];
+}
+
+static NSInteger DPApplyAgentLogos(void) {
+    NSInteger n = 0;
+    for (NSView *cell in DPFindViews(DPDiaTabGroupCell)) { DPApplyAgentLogo(cell); n++; }
+    return n;
+}
+
+// Dia reuses group cells as the sidebar scrolls and changes. Re-apply after each layout of a cell.
+static IMP DPOrigGroupCellLayout;
+static void DPGroupCell_layout(NSView *self, SEL _cmd) {
+    if (DPOrigGroupCellLayout) ((void (*)(id, SEL))DPOrigGroupCellLayout)(self, _cmd);
+    else { struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) }; ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd); }
+    DPApplyAgentLogo(self);
+}
+static void DPInstallAgentLogos(void) {
+    static BOOL done;
+    if (done) return;
+    done = YES;
+    Class c = objc_getClass(DPDiaTabGroupCell);
+    if (!c) return;
+    Method own = NULL;
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    for (unsigned i = 0; i < n; i++) if (method_getName(ms[i]) == @selector(layout)) own = ms[i];
+    free(ms);
+    if (own) DPOrigGroupCellLayout = method_setImplementation(own, (IMP)DPGroupCell_layout);
+    else class_addMethod(c, @selector(layout), (IMP)DPGroupCell_layout, "v@:");
+    DPApplyAgentLogos();
 }
 
 static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply);
@@ -1128,6 +1321,188 @@ static NSDictionary *DPTabStateSet(NSView *row, NSDictionary *set, NSString **er
     return @{ @"changed": changed, @"size": @(size), @"state": d };
 }
 
+// ---------- the agent's line under a tab title ----------
+// Dia builds the second line of a row only from its own sources, and rebuilds the row on select,
+// title change and more. So the core keeps the wanted line per Dia tab id and checks twice a second.
+// When the row shows something else, it sets the line again. Clearing removes only our own line.
+typedef void *(*DPStrToNSFn)(uint64_t a, uint64_t b) __attribute__((swiftcall));
+static NSMutableDictionary<NSString *, NSDictionary *> *DPRowLines;   // Dia tab id -> {text, status}
+static NSTimer *DPRowLineTimer;
+
+// The row's current second line, or nil.
+static NSString *DPRowSubtitleNow(NSView *row) {
+    id cv = DPSwiftValue(row, @"coalescedContentView");
+    id subject = DPSwiftValue(DPSwiftValue(cv, @"viewModel"), @"stateSubject");
+    const void *meta = DPSwiftMetadata("5TabUI19TabContentViewModelC5StateV");
+    DPSubjectGet get = (DPSubjectGet)dlsym(RTLD_DEFAULT, "$s7Combine19CurrentValueSubjectC5valuexvg");
+    DPStrToNSFn toNS = (DPStrToNSFn)dlsym(RTLD_DEFAULT, "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+    if (!subject || !meta || !get || !toNS) return nil;
+    NSArray *f = DPSwiftStructFields(meta)[@"sidebarSubtitle"];
+    const void *optMeta = DPFieldTypeMeta(meta, @"sidebarSubtitle"), *payMeta = optMeta ? ((const void **)optMeta)[2] : NULL;
+    size_t size = DPSwiftSize(meta);
+    if (!f || !payMeta || size < 64 || size > 4096) return nil;
+    size_t off = [f[0] unsignedLongValue];
+    uint8_t *buf = calloc(1, size);
+    get(buf, (__bridge void *)subject);
+    NSString *text = nil;
+    unsigned tag = ((unsigned (*)(const void *, unsigned, const void *))DPVWT(payMeta, 6))(buf + off, 1, payMeta);
+    if (tag == 0) { uint64_t *w = (uint64_t *)(buf + off); text = (__bridge_transfer NSString *)toNS(w[0], w[1]); }
+    ((void (*)(void *, const void *))DPVWT(meta, 1))(buf, meta);
+    free(buf);
+    return text;
+}
+
+static void DPRowLinesTick(void) {
+    for (NSString *tabID in DPRowLines.allKeys) {
+        NSDictionary *want = DPRowLines[tabID];
+        NSView *row = DPTabRowByID(tabID, NULL);
+        if (!row) {
+            // The row is not drawn now (another space, or the tab closed). Keep the line for 10 minutes.
+            NSMutableDictionary *m = [want mutableCopy];
+            if (!m[@"missSince"]) m[@"missSince"] = NSDate.date;
+            if (-[m[@"missSince"] timeIntervalSinceNow] > 600) [DPRowLines removeObjectForKey:tabID]; else DPRowLines[tabID] = m;
+            continue;
+        }
+        if (want[@"missSince"]) { NSMutableDictionary *m = [want mutableCopy]; [m removeObjectForKey:@"missSince"]; DPRowLines[tabID] = want = m; }
+        NSString *now = DPRowSubtitleNow(row), *text = want[@"text"];
+        if ([text isKindOfClass:NSString.class]) {
+            if (![now isEqualToString:text]) { NSString *e = nil; DPTabStateSet(row, @{ @"sidebarSubtitle": text, @"isStatusText": want[@"status"] ?: @NO }, &e); }
+        } else {
+            NSString *mine = want[@"last"];
+            if (mine && [now isEqualToString:mine]) { NSString *e = nil; DPTabStateSet(row, @{ @"sidebarSubtitle": [NSNull null] }, &e); }
+            [DPRowLines removeObjectForKey:tabID];
+        }
+    }
+    if (!DPRowLines.count) { [DPRowLineTimer invalidate]; DPRowLineTimer = nil; }
+}
+
+static void DPSetRowLine(NSString *tabID, NSString *text, BOOL status) {
+    if (!DPRowLines) DPRowLines = [NSMutableDictionary dictionary];
+    NSString *last = [DPRowLines[tabID][@"text"] isKindOfClass:NSString.class] ? DPRowLines[tabID][@"text"] : DPRowLines[tabID][@"last"];
+    DPRowLines[tabID] = text.length ? @{ @"text": text, @"status": @(status) } : @{ @"text": [NSNull null], @"last": last ?: @"" };
+    DPRowLinesTick();
+    if (DPRowLines.count && !DPRowLineTimer) {
+        DPRowLineTimer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { DPRowLinesTick(); }];
+        [NSRunLoop.mainRunLoop addTimer:DPRowLineTimer forMode:NSRunLoopCommonModes];
+    }
+}
+
+static const void *DPClassFieldMeta(Class cls, NSString *field);
+static NSString *DPTypeName(const void *meta);
+typedef void *(*DPStrToNS)(uint64_t a, uint64_t b) __attribute__((swiftcall));
+// Lab only: sets a tab's agent status at its source, so that it survives Dia's own recompute of the row.
+// It writes the inputs of TabStatusController (taskChat.agent, browserUse.paneActivity[content].isActive)
+// and the copies that CoalescedTabContentController rebuilds the row from (status, toolLabel,
+// shownLiveItemSubtitle). Field offsets come from the Swift reflection metadata at run time.
+static NSDictionary *DPAgentStatusSet(NSView *row, NSDictionary *set, NSString *content, NSString **err) {
+    id cv = DPSwiftValue(row, @"coalescedContentView"), vm = DPSwiftValue(cv, @"viewModel");
+    id C = DPLabStep(vm, @"~delegate");
+    Class cc = NSClassFromString(@"TabUI.CoalescedTabContentController"), sc = NSClassFromString(@"TabUI.TabStatusController");
+    if (!C || object_getClass(C) != cc) { *err = @"no CoalescedTabContentController"; return nil; }
+    uint8_t *c = (uint8_t *)(__bridge void *)C;
+    NSMutableDictionary *offs = [NSMutableDictionary dictionary];
+    {   // field offsets of both classes, by name
+        for (Class k in @[ cc, sc ]) {
+            const uint8_t *desc = *(const uint8_t **)((uint8_t *)(__bridge void *)k + 0x40), *fd = DPRel(desc + 16);
+            uint32_t nf = *(const uint32_t *)(desc + 36), fovo = *(const uint32_t *)(desc + 40);
+            uint16_t rs = *(const uint16_t *)(fd + 10); uint32_t nr = *(const uint32_t *)(fd + 12);
+            for (uint32_t i = 0; i < nr && i < nf; i++) { const char *nm = DPRel(fd + 16 + i * rs + 8); if (nm) offs[[NSString stringWithFormat:@"%@.%s", k == cc ? @"C" : @"S", nm]] = @(((uintptr_t *)(__bridge void *)k)[fovo + i]); }
+        }
+    }
+    #define OFF(n) ((size_t)[offs[n] unsignedLongValue])
+    if (!offs[@"C.status"] || !offs[@"C.statusController"] || !offs[@"S.taskChat"] || !offs[@"S.browserUse"]) { *err = @"field offsets not found"; return nil; }
+    uint8_t *S = *(uint8_t **)(c + OFF(@"C.statusController"));
+    if (!S || object_getClass((__bridge id)(void *)S) != sc) { *err = @"no TabStatusController"; return nil; }
+    const void *stMeta = DPSwiftMetadata("5TabUI19TabStatusControllerC5StateV");
+    NSDictionary *sf = DPSwiftStructFields(stMeta);
+    NSMutableArray *done = [NSMutableArray array];
+    uint8_t *st = c + OFF(@"C.status"), *agent = S + OFF(@"S.taskChat");  // ChatStatus.agent is at +0
+    // Bool and Int fields: C.status and the matching TabAgentActivity input.
+    NSDictionary *map = @{ @"isAgentWorking": @0, @"isWaitingForUser": @1, @"isAgentUnread": @2 };
+    for (NSString *k in map) if (set[k]) { BOOL b = [set[k] boolValue]; st[[sf[k][0] intValue]] = b; agent[[map[k] intValue]] = b; [done addObject:k]; }
+    if (set[@"doneStickerCount"]) { long n = [set[@"doneStickerCount"] longValue]; *(long *)(st + [sf[@"doneStickerCount"][0] intValue]) = n; *(long *)(agent + 8) = n; [done addObject:@"doneStickerCount"]; }
+    // The browser-use cursor: C.status.browserUseControlledContentID and paneActivity[content].isActive.
+    if (set[@"cursor"]) {
+        BOOL on = [set[@"cursor"] boolValue];
+        const void *optMeta = DPFieldTypeMeta(stMeta, @"browserUseControlledContentID"), *pay = ((const void **)optMeta)[2];
+        uint8_t *p = st + [sf[@"browserUseControlledContentID"][0] intValue];
+        ((void (*)(void *, const void *))DPVWT(optMeta, 1))(p, optMeta);
+        if (on && content) { DPSwiftStr str = DPSwiftString(content); memcpy(p, &str, 16); } else DPStoreNone(p, pay);
+        // paneActivity: native dictionary storage; find the bucket whose key is the content id.
+        uint8_t *storage = *(uint8_t **)(S + OFF(@"S.browserUse") + 8);
+        long count = DPLabWord(storage + 16); int scale = (int)(int8_t)(DPLabWord(storage + 32) & 0xff);
+        DPStrToNS toNS = (DPStrToNS)dlsym(RTLD_DEFAULT, "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+        const void *bu = DPClassFieldMeta(sc, @"browserUse"), *dm = DPFieldTypeMeta(bu, @"paneActivity"), *valMeta = dm ? ((const void **)dm)[3] : NULL;
+        size_t stride = valMeta ? *(size_t *)((uint8_t *)((void **)valMeta)[-1] + 0x48) : 0;
+        BOOL hit = NO;
+        if (count > 0 && scale > 0 && scale < 20 && stride && toNS && content) {
+            uint8_t *keys = (uint8_t *)DPLabWord(storage + 48), *vals = (uint8_t *)DPLabWord(storage + 56); uint64_t *bits = (uint64_t *)(storage + 64);
+            for (long i = 0; i < (1L << scale); i++) if (bits[i / 64] & (1ULL << (i % 64))) {
+                uint64_t *kp = (uint64_t *)(keys + 16 * i);
+                NSString *ks = (__bridge_transfer NSString *)toNS(kp[0], kp[1]);
+                if ([ks caseInsensitiveCompare:content] == NSOrderedSame) { vals[stride * i] = on; hit = YES; }
+            }
+        }
+        [done addObject:[NSString stringWithFormat:@"cursor (paneActivity %@, %ld panes)", hit ? @"set" : @"not found", count]];
+    }
+    // waitingQuestion: Optional<String> in C.status and in S.taskChat.question (ChatStatus +16).
+    if (set[@"waitingQuestion"]) {
+        const void *om = DPFieldTypeMeta(stMeta, @"waitingQuestion");
+        uint8_t *targets[2] = { st + [sf[@"waitingQuestion"][0] intValue], agent + 16 };
+        for (int i = 0; i < 2; i++) {
+            ((void (*)(void *, const void *))DPVWT(om, 1))(targets[i], om);
+            if ([set[@"waitingQuestion"] isKindOfClass:NSString.class]) { DPSwiftStr str = DPSwiftString(set[@"waitingQuestion"]); memcpy(targets[i], &str, 16); } else DPStoreNone(targets[i], ((const void **)om)[2]);
+        }
+        [done addObject:@"waitingQuestion"];
+    }
+    // toolLabel: Optional<String> on C.
+    if (set[@"toolLabel"] && offs[@"C.toolLabel"]) {
+        const void *om = DPClassFieldMeta(cc, @"toolLabel"); uint8_t *p = c + OFF(@"C.toolLabel");
+        ((void (*)(void *, const void *))DPVWT(om, 1))(p, om);
+        if ([set[@"toolLabel"] isKindOfClass:NSString.class]) { DPSwiftStr str = DPSwiftString(set[@"toolLabel"]); memcpy(p, &str, 16); } else DPStoreNone(p, ((const void **)om)[2]);
+        [done addObject:@"toolLabel"];
+    }
+    // shownLiveItemSubtitle: Optional<LiveItemSubtitle(contentID, subtitle: TabBarSubtitle, completionGeneration)> on C.
+    if (set[@"subtitle"] && offs[@"C.shownLiveItemSubtitle"]) {
+        const void *om = DPClassFieldMeta(cc, @"shownLiveItemSubtitle"), *pay = ((const void **)om)[2];
+        const void *tbs = DPFieldTypeMeta(pay, @"subtitle");
+        uint8_t *p = c + OFF(@"C.shownLiveItemSubtitle");
+        ((void (*)(void *, const void *))DPVWT(om, 1))(p, om);
+        if ([set[@"subtitle"] isKindOfClass:NSString.class] && content) {
+            memset(p, 0, DPSwiftSize(pay));
+            DPSwiftStr cid = DPSwiftString(content), txt = DPSwiftString(set[@"subtitle"]);
+            memcpy(p, &cid, 16); memcpy(p + 16, &txt, 16);
+            DPStoreNone(p + 16 + 16, ((const void **)DPFieldTypeMeta(tbs, @"inlineIconPlacement"))[2]);
+            DPStoreNone(p + 16 + 32, ((const void **)DPFieldTypeMeta(tbs, @"trailingSFSymbol"))[2]);
+            p[16 + 48] = [set[@"isStatusText"] boolValue];
+            *(long *)(p + 72) = 0;
+        } else DPStoreNone(p, pay);
+        [done addObject:@"subtitle"];
+    }
+    // Copy C.status into the current value of TabStatusController._state (a CurrentValueSyncChannel<State>),
+    // so a row controller that subscribes later reads the same state.
+    NSString *channel = @"not found";
+    if (offs[@"S._state"]) {
+        uint8_t *ch = *(uint8_t **)(S + OFF(@"S._state"));
+        Class chc = ch ? object_getClass((__bridge id)(void *)ch) : nil;
+        const uint8_t *desc = chc ? *(const uint8_t **)((uint8_t *)(__bridge void *)chc + 0x40) : NULL, *fd = desc ? DPRel(desc + 16) : NULL;
+        if (fd && [DPTypeName((__bridge void *)chc) hasPrefix:@"Core.CurrentValueSyncChannel<TabUI.TabStatusController.State>"]) {
+            uint32_t nf = *(const uint32_t *)(desc + 36), fovo = *(const uint32_t *)(desc + 40);
+            uint16_t rs = *(const uint16_t *)(fd + 10); uint32_t nr = *(const uint32_t *)(fd + 12);
+            for (uint32_t i = 0; i < nr && i < nf; i++) { const char *nm = DPRel(fd + 16 + i * rs + 8);
+                if (nm && !strcmp(nm, "value")) { uintptr_t vo = ((uintptr_t *)(__bridge void *)chc)[fovo + i];
+                    ((void (*)(void *, const void *, const void *))DPVWT(stMeta, 3))(ch + vo, st, stMeta);  // assignWithCopy
+                    channel = [NSString stringWithFormat:@"value @%lu updated", vo]; } }
+        }
+    }
+    [done addObject:[NSString stringWithFormat:@"channel %@", channel]];
+    #undef OFF
+    id sbox = DPSwiftValue(C, @"status"), tc = DPSwiftValue((__bridge id)(void *)S, @"taskChat");
+    return @{ @"done": done, @"C.status": [sbox description] ?: @"", @"S.taskChat": [tc description] ?: @"",
+              @"S.browserUse": [DPSwiftValue((__bridge id)(void *)S, @"browserUse") description] ?: @"", @"C.toolLabel": [DPSwiftValue(C, @"toolLabel") description] ?: @"nil",
+              @"C.shownLiveItemSubtitle": [DPSwiftValue(C, @"shownLiveItemSubtitle") description] ?: @"nil" };
+}
+
 
 static void DPLabViewTree(NSView *v, int depth, NSMutableArray *out) {
     if (out.count > 200) return;
@@ -1161,6 +1536,20 @@ static const void *DPFieldTypeMeta(const void *meta, NSString *field) {
         const uint8_t *rec = fd + 16 + i * recSize;
         const char *name = DPRel(rec + 8); const uint8_t *type = DPRel(rec + 4);
         if (name && type && [@(name) isEqualToString:field]) return get((const char *)type, DPMangledLen(type), desc, isClass ? NULL : (const void *const *)((const void **)meta + 2));
+    }
+    return NULL;
+}
+// The metadata of a stored field's type in a non-generic Swift class (descriptor at metadata+0x40).
+static const void *DPClassFieldMeta(Class cls, NSString *field) {
+    if (!cls) return NULL;
+    const uint8_t *desc = *(const uint8_t **)((uint8_t *)(__bridge void *)cls + 0x40), *fd = desc ? DPRel(desc + 16) : NULL;
+    if (!fd) return NULL;
+    uint16_t recSize = *(const uint16_t *)(fd + 10); uint32_t nrec = *(const uint32_t *)(fd + 12);
+    const void *(*get)(const char *, size_t, const void *, const void *const *) = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
+    for (uint32_t i = 0; i < nrec; i++) {
+        const uint8_t *rec = fd + 16 + i * recSize;
+        const char *name = DPRel(rec + 8); const uint8_t *type = DPRel(rec + 4);
+        if (name && type && [@(name) isEqualToString:field]) return get((const char *)type, DPMangledLen(type), desc, NULL);
     }
     return NULL;
 }
@@ -1306,6 +1695,24 @@ __attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPRe
 static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     DPWantDepth = [req[@"depth"] isKindOfClass:NSNumber.class] ? [req[@"depth"] integerValue] : -1;
     NSString *cmd = req[@"cmd"], *tab = [req[@"tab"] isKindOfClass:NSString.class] ? req[@"tab"] : nil;
+    // Draws a Dia window into a PNG in-process: what the window shows, with nothing raised or moved.
+    // Optional rect {x,y,w,h} in window points, from the top left.
+    if ([cmd isEqualToString:@"render"]) {
+        NSWindow *win = nil;
+        for (NSWindow *w in NSApp.orderedWindows)
+            if (w.isVisible && w.alphaValue > 0.5 && w.frame.size.width > 600 && [w.contentView isKindOfClass:NSView.class]) { win = w; break; }
+        if (!win) return reply(nil, @"no visible Dia window");
+        NSView *v = win.contentView.superview ?: win.contentView;
+        NSRect r = v.bounds;
+        NSDictionary *q = [req[@"rect"] isKindOfClass:NSDictionary.class] ? req[@"rect"] : nil;
+        if (q) r = NSMakeRect([q[@"x"] doubleValue], v.isFlipped ? [q[@"y"] doubleValue] : NSHeight(v.bounds) - [q[@"y"] doubleValue] - [q[@"h"] doubleValue], [q[@"w"] doubleValue], [q[@"h"] doubleValue]);
+        NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:r];
+        if (!rep) return reply(nil, @"could not make a bitmap");
+        [v cacheDisplayInRect:r toBitmapImageRep:rep];
+        NSString *path = [req[@"path"] isKindOfClass:NSString.class] ? req[@"path"] : [NSTemporaryDirectory() stringByAppendingPathComponent:@"dia-render.png"];
+        BOOL ok = [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+        return reply(ok ? @{ @"path": path, @"w": @(rep.pixelsWide), @"h": @(rep.pixelsHigh), @"window": @(win.windowNumber) } : nil, ok ? nil : @"could not write the PNG");
+    }
     if ([cmd isEqualToString:@"rows"]) {
         NSMutableArray *out = [NSMutableArray array];
         for (NSView *row in DPAllTabRows()) {
@@ -1364,6 +1771,30 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(out, nil);
     }
     // Diagnostic: the class chain above one tab row, with frames. No titles.
+    // Diagnostic: the view tree of the header of the group that holds `tab`. Classes and frames only.
+    // {tab: Dia tab id, text (empty clears), status: italic}
+    if ([cmd isEqualToString:@"rowline"]) {
+        if (!tab || !DPTabRowByID(tab, NULL)) return reply(nil, @"no row with that Dia tab id");
+        DPSetRowLine(tab, [req[@"text"] isKindOfClass:NSString.class] ? req[@"text"] : nil, [req[@"status"] boolValue]);
+        return reply(@{ @"lines": @(DPRowLines.count) }, nil);
+    }
+    if ([cmd isEqualToString:@"agentlogos"]) { DPInstallAgentLogos(); return reply(@{ @"groups": @(DPApplyAgentLogos()) }, nil); }
+    if ([cmd isEqualToString:@"headertree"]) {
+        NSView *row = tab ? DPTabRow(tab) : nil;
+        NSView *group = row ? DPGroupViewOf(row) : nil;
+        NSView *header = group ? (DPFindHeader(group) ?: group) : nil;
+        if (!header) return reply(nil, @"no group for that tab");
+        NSMutableArray *out = [NSMutableArray array];
+        __block void (^walk)(NSView *, NSInteger);
+        __block __weak void (^weakWalk)(NSView *, NSInteger);
+        weakWalk = walk = ^(NSView *v, NSInteger d) {
+            if (d > 7 || out.count > 80) return;
+            [out addObject:[NSString stringWithFormat:@"%@%@ %@%@", [@"" stringByPaddingToLength:d * 2 withString:@" " startingAtIndex:0], NSStringFromClass(v.class), NSStringFromRect(v.frame), v.isHidden ? @" hidden" : @""]];
+            for (NSView *k in v.subviews) weakWalk(k, d + 1);
+        };
+        walk(header, 0);
+        return reply(out, nil);
+    }
     if ([cmd isEqualToString:@"ancestry"]) {
         NSView *row = tab ? DPTabRow(tab) : DPAllTabRows().firstObject;
         if (!row) return reply(nil, @"no row");
@@ -1801,13 +2232,40 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(out, nil);
     }
     // Test-lab: show agent states on a sidebar row. {"tab": Dia tab id, or "row": index, "set": {...}, "fields": true}
+    // Dia's own agent signals on a tab row, written at their source so they survive every row rebuild.
+    // {tab: Dia tab id or title, content, set:{isAgentWorking, isWaitingForUser, waitingQuestion, isAgentUnread, doneStickerCount, cursor}, push}
+    if ([cmd isEqualToString:@"agentstatus"]) {
+        NSView *row = tab ? (DPTabRowByID(tab, NULL) ?: DPTabRow(tab)) : nil;
+        if (!row) return reply(nil, @"no row");
+        NSString *err = nil;
+        NSDictionary *set = req[@"set"] ?: @{};
+        NSDictionary *r = DPAgentStatusSet(row, set, req[@"content"], &err);
+        if (!r) return reply(nil, err);
+        if ([req[@"push"] boolValue]) {
+            // Show the change now: publish the matching row view-model fields. Dia's next recompute
+            // of the row derives the same values from the source written above.
+            NSMutableDictionary *v = [NSMutableDictionary dictionary];
+            for (NSString *k in @[ @"isAgentWorking", @"isWaitingForUser", @"doneStickerCount" ]) if (set[k]) v[k] = set[k];
+            if (set[@"isAgentUnread"]) v[@"isUnread"] = set[@"isAgentUnread"];
+            if (set[@"cursor"]) { v[@"browserUseCursorContentID"] = [set[@"cursor"] boolValue] && req[@"content"] ? req[@"content"] : [NSNull null]; v[@"showsBrowserUseHand"] = set[@"cursor"]; }
+            if (set[@"isWaitingForUser"] || set[@"waitingQuestion"]) {
+                BOOL waiting = set[@"isWaitingForUser"] ? [set[@"isWaitingForUser"] boolValue] : NO;
+                NSString *q = [set[@"waitingQuestion"] isKindOfClass:NSString.class] ? set[@"waitingQuestion"] : @"Waiting for you";
+                v[@"sidebarSubtitle"] = waiting ? q : [NSNull null]; v[@"isStatusText"] = @YES;
+            }
+            NSString *e2 = nil; NSDictionary *pr = DPTabStateSet(row, v, &e2);
+            NSMutableDictionary *m = [r mutableCopy]; m[@"pushed"] = pr ? pr[@"changed"] : (e2 ?: @"failed"); r = m;
+        }
+        return reply(r, nil);
+    }
     if ([cmd isEqualToString:@"tabstate"]) {
-        if (!DPIsLab()) return reply(nil, @"tabstate works only in the lab Dia");
-        NSView *row = req[@"tab"] ? DPTabRowByID(req[@"tab"], NULL) : DPAllTabRows()[MIN((NSUInteger)[req[@"row"] intValue], DPAllTabRows().count - 1)];
+        if (!DPIsLab() && [req[@"set"] count]) return reply(nil, @"tabstate sets values only in the lab Dia; it reads anywhere");
+        NSView *row = tab ? (DPTabRowByID(tab, NULL) ?: DPTabRow(tab)) : DPAllTabRows()[MIN((NSUInteger)[req[@"row"] intValue], DPAllTabRows().count - 1)];
         if (!row) return reply(nil, @"no row");
         if ([req[@"fields"] boolValue]) return reply(DPSwiftStructFields(DPSwiftMetadata("5TabUI19TabContentViewModelC5StateV")), nil);
         NSString *err = nil;
         NSDictionary *r = DPTabStateSet(row, req[@"set"] ?: @{}, &err);
+        if (r) { NSMutableDictionary *m = [r mutableCopy]; m[@"tabID"] = DPRowTabID(row) ?: [NSNull null]; r = m; }
         return r ? reply(r, nil) : reply(nil, err);
     }
     // Test-lab: render a view to a PNG in-process, with nothing on screen. {"what": "row"|"sidebar"|"window", "tab" or "row", "path", "scale"}
@@ -1856,8 +2314,27 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // A step "?" unwraps an Optional (its payload type is the first generic argument).
     if ([cmd isEqualToString:@"typeinfo"]) {
         if (!DPIsLab()) return reply(nil, @"typeinfo works only in the lab Dia");
-        const void *m = DPSwiftMetadata([req[@"type"] ?: @"5TabUI19TabContentViewModelC5StateV" UTF8String]);
-        for (NSString *k in req[@"path"] ?: @[]) m = [k isEqual:@"?"] ? (m ? ((const void **)m)[2] : NULL) : DPFieldTypeMeta(m, k);
+        NSArray *path = req[@"path"] ?: @[];
+        const void *m = NULL;
+        if (req[@"class"] || req[@"ptr"]) {  // a Swift class (by name, or the class of the object at ptr): the first path element is one of its stored fields
+            Class c = req[@"ptr"] ? (DPLabHeapObject((void *)strtoull([req[@"ptr"] UTF8String], NULL, 16)) ? object_getClass((__bridge id)(void *)strtoull([req[@"ptr"] UTF8String], NULL, 16)) : nil) : NSClassFromString(req[@"class"]);
+            if (!c) return reply(nil, @"no such class");
+            if (!path.count) {  // every stored field, with its offset from the class metadata's field offset vector
+                NSMutableArray *iv = [NSMutableArray array];
+                const uint8_t *desc = *(const uint8_t **)((uint8_t *)(__bridge void *)c + 0x40), *fd = desc ? DPRel(desc + 16) : NULL;
+                if (!fd) return reply(nil, @"no field descriptor");
+                uint32_t nf = *(const uint32_t *)(desc + 36), fovo = *(const uint32_t *)(desc + 40);
+                uint16_t recSize = *(const uint16_t *)(fd + 10); uint32_t nrec = *(const uint32_t *)(fd + 12);
+                for (uint32_t i = 0; i < nrec && i < nf; i++) {
+                    const char *nm = DPRel(fd + 16 + i * recSize + 8); if (!nm) continue;
+                    const void *fm = DPClassFieldMeta(c, @(nm));
+                    [iv addObject:[NSString stringWithFormat:@"%s @%lu %@ size=%zu", nm, ((uintptr_t *)(__bridge void *)c)[fovo + i], DPTypeName(fm), DPSwiftSize(fm)]];
+                }
+                return reply(@{ @"class": DPTypeName((__bridge void *)c), @"ivars": iv }, nil);
+            }
+            m = DPClassFieldMeta(c, path[0]); path = [path subarrayWithRange:NSMakeRange(1, path.count - 1)];
+        } else m = DPSwiftMetadata([req[@"type"] ?: @"5TabUI19TabContentViewModelC5StateV" UTF8String]);
+        for (NSString *k in path) m = [k isEqual:@"?"] ? (m ? ((const void **)m)[2] : NULL) : DPFieldTypeMeta(m, k);
         return reply(DPTypeInfo(m), nil);
     }
     if ([cmd isEqualToString:@"scanptr"]) {
@@ -2664,6 +3141,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     if (!tab && ![cmd isEqualToString:@"statefields"]) return reply(nil, @"tab is required");
     if ([cmd isEqualToString:@"nest"]) return DPNest(tab, reply);
+    if ([cmd isEqualToString:@"iconnames"]) return DPIconNames(tab, reply);
     if ([cmd isEqualToString:@"icon"]) return DPIcon(tab, [req[@"icon"] isKindOfClass:NSString.class] ? req[@"icon"] : @"circlesInHexagon", [req[@"clear"] boolValue], reply);
     if ([cmd isEqualToString:@"items"] || [cmd isEqualToString:@"run"]) {
         NSString *error = nil;

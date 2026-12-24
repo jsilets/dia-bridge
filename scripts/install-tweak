@@ -11,6 +11,6 @@ tweak="$support/DiaPatches/local/AgentHost"
 ext="$support/dia-bridge/extension"
 mkdir -p "$tweak" "$ext"
 cp "$here/tweak/AgentHost/"*.m "$tweak/"
-cp "$here/extension/"* "$ext/"
+cp -R "$here/extension/." "$ext/"
 PATH=/usr/bin:$PATH "$support/DiaPatches/bin/diatweaks" local build AgentHost
 echo "Relaunch Dia to load the tweak and the extension."

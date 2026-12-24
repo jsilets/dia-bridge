@@ -198,6 +198,10 @@ static void DPInstallAgentHost(void) {
     BOOL hasExtension = [NSFileManager.defaultManager fileExistsAtPath:[extension stringByAppendingPathComponent:@"manifest.json"]];
     if (!DPAgentHost.on) { if (hasExtension) DPDropExtension(extension); return; }
     if (hasExtension) DPLoadExtension(extension);
+    // No yellow "started debugging this browser" bar. The toolbar logo and the agent groups show
+    // agent work instead. JavaScript from Apple Events lets the core run scripts in a tab.
+    DPAddLaunchFlag(@"--silent-debugger-extension-api");
+    DPAddLaunchFlag(@"--enable-applescript-javascript");
     DPHook("NSMenu", @selector(popUpMenuPositioningItem:atLocation:inView:), (IMP)DPMenu_popUp);
     DPHookClass(object_getClass(NSMenu.class), @selector(popUpContextMenu:withEvent:forView:), (IMP)DPMenu_popUpContext);
     DPOnLaunch(^{ DPLoadCore(); DPStartHost(); });

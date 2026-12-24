@@ -19,6 +19,9 @@ export const state = {
   agentGroups: new Map<string, number>(),            // `${agent}:${windowId}` -> groupId for tabs the agent opened
   handoffs: new Map<string, { message: string; done: boolean; tabId?: number; created: number }>(),
   agentWindows: new Set<number>(),                   // Chromium window ids of the hidden agent window, one per profile
+  needs: new Map<number, { agent: string; reason: string; since: number }>(), // tabs that wait for the user's own hands
+  lines: new Map<number, { agent: string; text: string; at: number }>(),      // the line under each agent tab's title
+  refNames: new Map<number, Map<string, string>>(),  // tabId -> ref -> what the element says, for the line
 };
 type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened" | "hidden"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string };
 
@@ -28,11 +31,141 @@ export function agentLabel(agent: string): string {
   if (a.includes("codex")) return "Codex";
   if (a.includes("gemini")) return "Gemini";
   if (a.includes("cursor")) return "Cursor";
+  if (/\bgpt|openai|chatgpt/.test(a)) return "GPT";
   const word = agent.replace(/[-_]+/g, " ").trim().split(/\s+/)[0] || "Agent";
   return word[0].toUpperCase() + word.slice(1);
 }
-const groupTitle = (agent: string) => `${agentLabel(agent)} · working`;
+// An agent's group carries only its name. The tab rows show what the agent does.
+const groupTitle = (agent: string) => agentLabel(agent);
+const AGENT_NAMES = new Set(["Claude", "Codex", "Gemini", "Cursor", "GPT"]);
+
+// ---------- the line under the tab title ----------
+// Each action sets one short line for its tab: the agent's own words when it passes `intent`,
+// or a line dia-bridge writes from the action itself. Dia shows it under the tab's title.
+function setLine(ctx: Ctx, tabId: number, text: string) {
+  if (state.needs.has(tabId) && !text.startsWith("Needs")) return; // the user's step stays on show until it is done
+  const line = text.replace(/\s+/g, " ").trim().slice(0, 80);
+  state.lines.set(tabId, { agent: ctx.agent, text: line, at: Date.now() });
+  rowLine(ctx, tabId, line, line.startsWith("Needs"));
+  if (!line.startsWith("Needs")) acting(ctx, tabId);
+}
+
+// ---------- Dia's own agent signals on the tab row ----------
+// The core writes them where Dia computes the row, so they survive every redraw:
+//   the agent acts now          -> the hand cursor
+//   the agent holds the tab     -> the "•••" pill (2.5 s after its last action; off after 2 minutes idle)
+//   the tab needs the user      -> the blue dot and an italic line, such as "Needs your password"
+//   the agent finished the tab  -> the done check; Dia clears it when the user opens the tab
+const contentIds = new Map<number, string>();
+const diaTabIds = new Map<number, string>();  // Chromium tab id -> Dia's own tab id, so a changing title does not lose the row
+const rowTimers = new Map<number, Timer[]>();
+// Dia's own tab id and the page's content id for a Chromium tab, found once by title.
+async function rowIds(ctx: Ctx, tabId: number): Promise<{ tab?: string; content?: string } | null> {
+  if (!(await hostAvailable())) return null;
+  if (!diaTabIds.has(tabId) || !contentIds.has(tabId)) {
+    const t = await getTab(ctx, tabId).catch(() => null);
+    if (!t) return null;
+    const r: any = await hostCall("tabstate", { tab: t.title }).catch(() => null);
+    const content = /contentID: ([0-9A-F-]{36})/.exec(String(r?.state ?? ""))?.[1];
+    if (content) contentIds.set(tabId, content);
+    if (typeof r?.tabID === "string") diaTabIds.set(tabId, r.tabID);
+  }
+  return { tab: diaTabIds.get(tabId), content: contentIds.get(tabId) };
+}
+async function rowSignal(ctx: Ctx, tabId: number, set: Record<string, unknown>) {
+  const ids = await rowIds(ctx, tabId);
+  if (!ids?.tab) return;
+  await hostCall("agentstatus", { tab: ids.tab, content: ids.content, push: true, set }).catch(() => {});
+}
+// The second line of the row. The core keeps it on show through Dia's redraws; empty text clears it.
+async function rowLine(ctx: Ctx, tabId: number, text: string, italic = false) {
+  const ids = await rowIds(ctx, tabId);
+  if (!ids?.tab) return;
+  await hostCall("rowline", { tab: ids.tab, text, status: italic }).catch(() => {});
+}
+function clearRowTimers(tabId: number) { for (const t of rowTimers.get(tabId) ?? []) clearTimeout(t); rowTimers.delete(tabId); }
+function acting(ctx: Ctx, tabId: number) {
+  clearRowTimers(tabId);
+  rowSignal(ctx, tabId, { cursor: true, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: false, doneStickerCount: 0 });
+  rowTimers.set(tabId, [
+    setTimeout(() => { if (!state.needs.has(tabId)) rowSignal(ctx, tabId, { cursor: false, isAgentWorking: true }); }, 2500),
+    setTimeout(() => { if (!state.needs.has(tabId)) { rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false }); rowLine(ctx, tabId, ""); } }, 120000),
+  ]);
+}
+function waitingRow(ctx: Ctx, tabId: number, question: string) {
+  clearRowTimers(tabId);
+  rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: true, waitingQuestion: question });
+}
+function doneRow(ctx: Ctx, tabId: number) {
+  clearRowTimers(tabId);
+  rowLine(ctx, tabId, "");
+  rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: true, doneStickerCount: 1 });
+}
+const hostOf = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "the page"; } };
+const quoted = (tabId: number, ref: string) => { const n = state.refNames.get(tabId)?.get(ref); return n ? `"${n.slice(0, 40)}"` : ref; };
+const intent = { type: "string", description: "Optional: what you are doing, in a few words, such as \"Filling the vendor form\". Dia shows it under the tab title." };
 const groupColor = (agent: string) => COLORS[agentLabel(agent).toLowerCase()] ?? "grey";
+
+// ---------- needs you ----------
+// dia-bridge decides when a tab needs the user, not the agent. After each action it checks the page
+// for a step only the user may do. The tab's line then says what the user must do, macOS shows a
+// notification, and every action on the tab stops until the step is gone.
+const BLOCKER_JS = `(() => {
+  const vis = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const any = sel => [...document.querySelectorAll(sel)].some(vis);
+  if (any('input[type=password]')) return 'a password';
+  if (any('input[autocomplete=one-time-code]')) return 'a one-time code';
+  if (any('input[autocomplete^=cc-], input[name*=cardnumber i], input[name*=card_number i]')) return 'card details';
+  if (any('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"]')) return 'a captcha';
+  return '';
+})()`;
+
+async function blockerOf(ctx: Ctx, tabId: number): Promise<string> {
+  try {
+    const r = await cdp(ctx, tabId, "Runtime.evaluate", { expression: BLOCKER_JS, returnByValue: true });
+    return String(r.result?.value ?? "");
+  } catch { return ""; }
+}
+
+function needsMessage(tabId: number) {
+  const n = state.needs.get(tabId)!;
+  return `The page asks for ${n.reason}. Agents must not enter it. Dia now shows the user that tab ${tabId} needs them. Tell the user in your chat what you need, then call wait_for_user with tabId ${tabId}.`;
+}
+
+// Runs after an action. Returns the message for the agent when the tab now needs the user.
+async function checkNeeds(ctx: Ctx, tabId: number): Promise<string | undefined> {
+  if (state.needs.has(tabId)) return needsMessage(tabId);
+  const reason = await blockerOf(ctx, tabId);
+  if (!reason) return;
+  state.needs.set(tabId, { agent: ctx.agent, reason, since: Date.now() });
+  setLine(ctx, tabId, `Needs your ${reason.replace(/^an? /, "")}`);
+  waitingRow(ctx, tabId, state.lines.get(tabId)!.text);
+  const note = `${agentLabel(ctx.agent)} needs you: the page asks for ${reason}.`;
+  Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-bridge"`]);
+  watchNeeds(ctx, tabId);
+  return needsMessage(tabId);
+}
+
+// Clears "needs you" when the step is gone: the page moved on, or the tab closed.
+function watchNeeds(ctx: Ctx, tabId: number) {
+  const tick = async () => {
+    const n = state.needs.get(tabId);
+    if (!n) return;
+    const tab = await getTab(ctx, tabId).catch(() => null);
+    if (!tab) { state.needs.delete(tabId); return; }
+    if (tab.status === "complete" && !(await blockerOf(ctx, tabId))) {
+      state.needs.delete(tabId);
+      setLine(ctx, tabId, "Continuing");
+      return;
+    }
+    setTimeout(tick, 1500);
+  };
+  setTimeout(tick, 1500);
+}
+
+function refuseIfNeeds(tabId: number) {
+  if (state.needs.has(tabId)) throw new Error(needsMessage(tabId));
+}
 
 // ---------- small wrappers ----------
 const call = (ctx: Ctx, path: string, ...args: unknown[]) => ctx.ext.call("call", [path, args]);
@@ -59,7 +192,7 @@ export function onExtEvent(ev: any) {
     state.refs.delete(ev.tabId);
     if (ev.reason === "canceled_by_user") state.stopped = { at: Date.now() };
   }
-  if (ev.event === "tabRemoved") { state.attached.delete(ev.tabId); state.refs.delete(ev.tabId); state.work.delete(ev.tabId); }
+  if (ev.event === "tabRemoved") { state.attached.delete(ev.tabId); state.refs.delete(ev.tabId); state.work.delete(ev.tabId); state.lines.delete(ev.tabId); clearRowTimers(ev.tabId); contentIds.delete(ev.tabId); diaTabIds.delete(ev.tabId); state.needs.delete(ev.tabId); state.refNames.delete(ev.tabId); }
 }
 
 async function waitLoaded(ctx: Ctx, tabId: number, timeoutMs = 15000) {
@@ -80,6 +213,7 @@ const CONTEXT = new Set(["heading", "alert", "dialog", "status"]);
 async function snapshot(ctx: Ctx, tabId: number, maxLines = 400) {
   const { nodes } = await cdp(ctx, tabId, "Accessibility.getFullAXTree");
   const refs = new Map<string, number>();
+  const names = new Map<string, string>();
   const lines: string[] = [];
   let n = 0;
   for (const node of nodes) {
@@ -89,6 +223,7 @@ async function snapshot(ctx: Ctx, tabId: number, maxLines = 400) {
     if (INTERACTIVE.has(role) && node.backendDOMNodeId) {
       const ref = `e${++n}`;
       refs.set(ref, node.backendDOMNodeId);
+      if (name) names.set(ref, name);
       const value = node.value?.value ? ` value=${JSON.stringify(String(node.value.value).slice(0, 80))}` : "";
       const props = (node.properties ?? []).filter((p: any) => ["checked", "disabled", "expanded", "selected"].includes(p.name) && p.value?.value)
         .map((p: any) => ` ${p.name}`).join("");
@@ -99,6 +234,7 @@ async function snapshot(ctx: Ctx, tabId: number, maxLines = 400) {
     if (lines.length >= maxLines) { lines.push(`… cut at ${maxLines} lines`); break; }
   }
   state.refs.set(tabId, refs);
+  state.refNames.set(tabId, names);
   const tab = await getTab(ctx, tabId);
   return `Tab ${tabId}: ${tab.title}\n${tab.url}\n\n${lines.join("\n") || "(no interactive elements)"}`;
 }
@@ -146,12 +282,14 @@ async function agentGroupFor(ctx: Ctx, tabId: number, windowId: number): Promise
   const g = await call(ctx, "tabs.group", { tabIds: [tabId], createProperties: { windowId } });
   await call(ctx, "tabGroups.update", g, { title: groupTitle(ctx.agent), color: groupColor(ctx.agent) });
   state.agentGroups.set(key, g);
+  sleep(400).then(() => getTab(ctx, tabId)).then(t => setGroupIcon(t.title)).catch(() => {}); // the agent's mark; does not hold up the tool
   return g;
 }
 
+// Gives the group an icon slot; the core then draws the agent's own mark there (Claude, GPT, Gemini).
 async function setGroupIcon(tabTitle: string, icon = "circlesInHexagon") {
   if (!(await hostAvailable())) return "skipped: AgentHost not running";
-  try { await hostCall("icon", { tab: tabTitle, icon }); return "set"; } catch (e: any) { return `failed: ${e.message}`; }
+  try { await hostCall("icon", { tab: tabTitle, icon }); await hostCall("agentlogos", {}).catch(() => {}); return "set"; } catch (e: any) { return `failed: ${e.message}`; }
 }
 
 // Put an agent marker around a tab the user already has, without changing the user's own group.
@@ -159,6 +297,14 @@ async function startWork(ctx: Ctx, tabId: number) {
   if (state.work.has(tabId)) return state.work.get(tabId)!;
   const tab = await getTab(ctx, tabId);
   const rec: WorkRecord = { agent: ctx.agent, mode: "wrapped", originalGroup: tab.groupId, index: tab.index, windowId: tab.windowId, agentGroup: -1 };
+  // A tab already in an agent group (from an earlier run) stays there: no group inside a group.
+  const current = tab.groupId >= 0 ? await call(ctx, "tabGroups.get", tab.groupId).catch(() => null) : null;
+  if (current && (AGENT_NAMES.has(current.title) || [...state.agentGroups.values()].includes(tab.groupId))) {
+    const own: WorkRecord = { ...rec, mode: "opened", agentGroup: tab.groupId };
+    state.work.set(tabId, own);
+    await rowIds(ctx, tabId);
+    return own;
+  }
   if (tab.groupId >= 0) {
     if (!(await hostAvailable())) throw new Error("This tab is inside the user's group. A nested agent group needs the AgentHost tweak, which is not running.");
     await hostCall("nest", { tab: tab.title });
@@ -174,6 +320,7 @@ async function startWork(ctx: Ctx, tabId: number) {
   state.work.set(tabId, rec);
   await sleep(250);  // let Dia lay out the renamed group before its menu is read
   rec.icon = await setGroupIcon((await getTab(ctx, tabId)).title);
+  await rowIds(ctx, tabId);  // find the row now, while the title is stable
   return rec;
 }
 
@@ -181,6 +328,8 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
   const rec = state.work.get(tabId);
   if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
   state.refs.delete(tabId);
+  state.lines.delete(tabId);
+  if (rec?.mode !== "hidden") doneRow(ctx, tabId);
   if (!rec) return { tabId, restored: "nothing to restore" };
   state.work.delete(tabId);
   if (rec.mode === "hidden") {
@@ -306,7 +455,8 @@ export const TOOLS: Tool[] = [
   { name: "status", description: "Show whether Dia's extension and the AgentHost tweak are connected, and whether the user stopped agents.",
     input: {}, async run(ctx) {
       return { extension: ctx.ext.connected() ? ctx.ext.info() : "not connected", profiles: ctx.ext.connected() ? await ctx.ext.call("connections", null) : [], agentHost: await hostAvailable(),
-        stopped: state.stopped ? new Date(state.stopped.at).toISOString() : false, working: [...state.work.keys()] };
+        stopped: state.stopped ? new Date(state.stopped.at).toISOString() : false, working: [...state.work.keys()],
+        lines: Object.fromEntries([...state.lines].map(([id, l]) => [id, { agent: agentLabel(l.agent), line: l.text, needsYou: state.needs.has(id) }])) };
     } },
   { name: "tabs_list", description: "List open Dia tabs with id, title, url, group, and whether the user is looking at it.",
     input: { query: str("Only tabs whose title or url contains this text") }, async run(ctx, a) {
@@ -354,12 +504,13 @@ export const TOOLS: Tool[] = [
       const t = await getTab(ctx, tabId);
       return { tabId, index: t.index, groupId: t.groupId };
     } },
-  { name: "tab_close", description: "Close a tab that an agent opened or that sits in an agent group (\"… · working\"). It never closes the user's other tabs.",
+  { name: "tab_close", description: "Close a tab that an agent opened or that sits in an agent group (named after an agent, such as \"Claude\"). It never closes the user's other tabs.",
     input: { tabId: num("The tab to close") }, required: ["tabId"], async run(ctx, a) {
       const tabId = needTab(a);
       const tab = await getTab(ctx, tabId);
       const group = tab.groupId >= 0 ? await call(ctx, "tabGroups.get", tab.groupId).catch(() => null) : null;
-      const mine = state.work.get(tabId)?.mode === "opened" || / · working$/.test(group?.title ?? "");
+      const agentGroups = new Set([...state.agentGroups.values(), ...[...state.work.values()].map(w => w.agentGroup)]);
+      const mine = state.work.get(tabId)?.mode === "opened" || agentGroups.has(tab.groupId) || AGENT_NAMES.has(group?.title ?? "") || / · working$/.test(group?.title ?? "");
       if (!mine) throw new Error("This tab is the user's. tab_close only closes tabs that agents opened or that sit in an agent group.");
       if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
       state.work.delete(tabId);
@@ -378,36 +529,61 @@ export const TOOLS: Tool[] = [
       for (const id of ids) out.push(await finishWork(ctx, id, !!a.closeOpened));
       return out;
     } },
-  { name: "navigate", description: "Load a URL in a tab and wait for it.", input: { tabId: num("Tab"), url: str("URL") }, required: ["tabId", "url"], async run(ctx, a) {
+  { name: "navigate", description: "Load a URL in a tab and wait for it.", input: { tabId: num("Tab"), url: str("URL"), intent }, required: ["tabId", "url"], async run(ctx, a) {
       const tabId = needTab(a);
+      setLine(ctx, tabId, a.intent || `Opening ${hostOf(a.url)}`);
       await call(ctx, "tabs.update", tabId, { url: a.url });
       state.refs.delete(tabId);
       await sleep(300);
       const t = await waitLoaded(ctx, tabId);
-      return { tabId, title: t.title, url: t.url };
+      // While the page loads, its title can be a bare URL, so the row may not be found yet. Show the line again now.
+      const line = state.lines.get(tabId);
+      if (line && !state.needs.has(tabId)) { rowLine(ctx, tabId, line.text); acting(ctx, tabId); }
+      const needsUser = await checkNeeds(ctx, tabId);
+      return { tabId, title: t.title, url: t.url, ...(needsUser ? { needsUser } : {}) };
     } },
   { name: "snapshot", description: "Read a tab as a list of elements with refs like [e5]. Use the refs with click and type. Works on background tabs.",
-    input: { tabId: num("Tab") }, required: ["tabId"], run: (ctx, a) => snapshot(ctx, needTab(a)) },
-  { name: "click", description: "Click an element by ref from the latest snapshot. Trusted input, background tab, no real mouse.",
-    input: { tabId: num("Tab"), ref: str("Ref like e5"), double: bool("Double click") }, required: ["tabId", "ref"], async run(ctx, a) {
+    input: { tabId: num("Tab"), intent }, required: ["tabId"], async run(ctx, a) {
       const tabId = needTab(a);
+      const t = await getTab(ctx, tabId);
+      setLine(ctx, tabId, a.intent || `Reading ${hostOf(t.url)}`);
+      return snapshot(ctx, tabId);
+    } },
+  { name: "click", description: "Click an element by ref from the latest snapshot. Trusted input, background tab, no real mouse.",
+    input: { tabId: num("Tab"), ref: str("Ref like e5"), double: bool("Double click"), intent }, required: ["tabId", "ref"], async run(ctx, a) {
+      const tabId = needTab(a);
+      refuseIfNeeds(tabId);
+      setLine(ctx, tabId, a.intent || `Clicking ${quoted(tabId, a.ref)}`);
       const p = await centerOf(ctx, tabId, refNode(tabId, a.ref));
       await mouseClick(ctx, tabId, p.x, p.y, a.double ? 2 : 1);
-      return `clicked ${a.ref}`;
+      await sleep(600);
+      const needsUser = await checkNeeds(ctx, tabId);
+      return needsUser ? { clicked: a.ref, needsUser } : `clicked ${a.ref}`;
     } },
   { name: "type", description: "Focus an element by ref and type text into it. Set clear to replace what is there. Set submit to press Enter after.",
-    input: { tabId: num("Tab"), ref: str("Ref like e5"), text: str("Text to type"), clear: bool("Replace the current value"), submit: bool("Press Enter after") },
+    input: { tabId: num("Tab"), ref: str("Ref like e5"), text: str("Text to type"), clear: bool("Replace the current value"), submit: bool("Press Enter after"), intent },
     required: ["tabId", "ref", "text"], async run(ctx, a) {
       const tabId = needTab(a);
+      refuseIfNeeds(tabId);
+      setLine(ctx, tabId, a.intent || `Typing in ${quoted(tabId, a.ref)}`);
       const backendNodeId = refNode(tabId, a.ref);
       await cdp(ctx, tabId, "DOM.focus", { backendNodeId });
+      const field = await cdp(ctx, tabId, "Runtime.evaluate", { returnByValue: true,
+        expression: "(e => e ? [e.type || '', e.autocomplete || '', e.name || ''].join('|').toLowerCase() : '')(document.activeElement)" });
+      if (/^password\||one-time-code|\|cc-|card.?number/.test(String(field.result?.value ?? "")) && (await checkNeeds(ctx, tabId) ?? true))
+        throw new Error(state.needs.has(tabId) ? needsMessage(tabId) : "Agents must not type into this field. Ask the user to fill it.");
       if (a.clear) {
         const { object } = await cdp(ctx, tabId, "DOM.resolveNode", { backendNodeId });
         await cdp(ctx, tabId, "Runtime.callFunctionOn", { objectId: object.objectId,
           functionDeclaration: "function(){ if ('value' in this) { this.value=''; this.dispatchEvent(new Event('input',{bubbles:true})); } else if (this.isContentEditable) this.textContent=''; }" });
       }
       await cdp(ctx, tabId, "Input.insertText", { text: a.text });
-      if (a.submit) await pressKey(ctx, tabId, "Enter");
+      if (a.submit) {
+        await pressKey(ctx, tabId, "Enter");
+        await sleep(800);
+        const needsUser = await checkNeeds(ctx, tabId);
+        if (needsUser) return { typed: a.ref, needsUser };
+      }
       return `typed into ${a.ref}`;
     } },
   { name: "press", description: "Press a key in a tab: Enter, Tab, Escape, Backspace, arrows, PageUp, PageDown.",
@@ -464,6 +640,14 @@ export const TOOLS: Tool[] = [
       Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-bridge"`]);
       return { token, cardTabId: card.id };
     } },
+  { name: "wait_for_user", description: "Wait until a tab no longer needs the user (dia-bridge clears it when the page moves on). Call it after an action returns needsUser.",
+    input: { tabId: num("The tab"), timeoutSec: num("Default 600") }, required: ["tabId"],
+    async run(_ctx, a) {
+      const tabId = needTab(a);
+      const end = Date.now() + (a.timeoutSec ?? 600) * 1000;
+      while (Date.now() < end) { if (!state.needs.has(tabId)) return "the user is done; continue"; await sleep(500); }
+      return "still waiting: the user has not finished";
+    } },
   { name: "handoff_wait", description: "Wait until the user marks a handoff as done.", input: { token: str("From handoff"), timeoutSec: num("Default 600") }, required: ["token"],
     async run(ctx, a) {
       const h = state.handoffs.get(a.token);
@@ -480,6 +664,9 @@ export const TOOLS: Tool[] = [
   { name: "group_icon", description: "Set the icon of the group that holds a tab, by icon name (default circlesInHexagon, the dotted ring), or clear it. Needs the AgentHost tweak.",
     input: { tab: str("Title of a tab in the group"), icon: str("Icon name"), clear: bool("Remove the icon") }, required: ["tab"],
     run: (_ctx, a) => hostCall("icon", { tab: a.tab, icon: a.icon ?? "circlesInHexagon", clear: !!a.clear }, 10000) },
+  { name: "group_icon_names", description: "List the icon names that group_icon accepts: every icon in Dia's icon picker. It opens the picker of the group that holds the tab, hidden, and changes nothing. Needs the AgentHost tweak.",
+    input: { tab: str("Title of a tab in any group") }, required: ["tab"],
+    run: (_ctx, a) => hostCall("iconnames", { tab: a.tab }, 10000) },
 ];
 
 export const TOOL_BY_NAME = new Map(TOOLS.map(t => [t.name, t]));

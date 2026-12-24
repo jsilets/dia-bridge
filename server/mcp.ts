@@ -17,7 +17,7 @@ const server = new Server(
   },
 );
 
-// The agent's name labels its tab group ("Claude · working"). DIA_BRIDGE_AGENT overrides the client's own name.
+// The agent's name labels its tab group ("Claude"). DIA_BRIDGE_AGENT overrides the client's own name.
 const agentName = () => process.env.DIA_BRIDGE_AGENT || server.getClientVersion()?.name || "agent";
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({

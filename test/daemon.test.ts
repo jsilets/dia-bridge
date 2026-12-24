@@ -36,14 +36,19 @@ function tabsCall(path: string, args: any[]): any {
     case "tabs.remove": tabs.splice(tabs.findIndex(t => t.id === a), 1); return;
     case "tabGroups.update": Object.assign(groups.get(a), b); return groups.get(a);
     case "tabGroups.query": return [...groups.values()];
+    case "tabGroups.get": { const g = groups.get(a); if (!g) throw new Error("No group"); return g; }
     case "windows.getAll": return [{ id: 9, focused: false }];
   }
   throw new Error(`fake: ${path}`);
 }
 
 let bigText: string | undefined;
+let pageAsks = "";                      // what the page's blocker check finds, such as "a password"
+let focusedField = "email|email|email"; // type|autocomplete|name of the focused field
 function cdpCall(tabId: number, method: string, params: any) {
   cdpLog.push({ tabId, method, params });
+  if (method === "Runtime.evaluate" && params.expression.includes("input[type=password]")) return { result: { value: pageAsks } };
+  if (method === "Runtime.evaluate" && params.expression.includes("document.activeElement")) return { result: { value: focusedField } };
   if (bigText && method === "Runtime.evaluate") return { result: { value: bigText } };
   if (method === "Accessibility.getFullAXTree") return { nodes: [
     { role: { value: "heading" }, name: { value: "Vendor signup" } },
@@ -123,9 +128,37 @@ test("type focuses the ref and inserts the text", async () => {
   await callTool("snapshot", { tabId: 2 });
   cdpLog.length = 0;
   await callTool("type", { tabId: 2, ref: "e1", text: "maria@northwind.test" });
-  expect(cdpLog.map(c => c.method)).toEqual(["DOM.focus", "Input.insertText"]);
+  expect(cdpLog.map(c => c.method)).toEqual(["DOM.focus", "Runtime.evaluate", "Input.insertText"]);
   expect(cdpLog[0].params.backendNodeId).toBe(41);
-  expect(cdpLog[1].params.text).toBe("maria@northwind.test");
+  expect(cdpLog[2].params.text).toBe("maria@northwind.test");
+  expect((await callTool("status")).lines[2].line).toBe('Typing in "Email"');
+});
+
+test("an agent cannot type into a password field", async () => {
+  await callTool("snapshot", { tabId: 2 });
+  focusedField = "password|current-password|pw";
+  pageAsks = "a password";
+  cdpLog.length = 0;
+  await expect(callTool("type", { tabId: 2, ref: "e1", text: "hunter2" })).rejects.toThrow("Agents must not enter it");
+  expect(cdpLog.some(c => c.method === "Input.insertText")).toBe(false);
+  focusedField = "email|email|email";
+  pageAsks = "";
+  await callTool("wait_for_user", { tabId: 2, timeoutSec: 5 });
+});
+
+test("a sign-in page marks the tab as needing the user, and it clears when the page moves on", async () => {
+  const { tabId } = await callTool("tab_open", { url: "https://app.test/" }, "claude-code");
+  const groupId = tabs.find(t => t.id === tabId)!.groupId;
+  pageAsks = "a password";
+  const r = await callTool("navigate", { tabId, url: "https://app.test/login" }, "claude-code");
+  expect(r.needsUser).toContain("The page asks for a password");
+  expect(groups.get(groupId).title).toBe("Claude");
+  expect((await callTool("status")).lines[tabId]).toEqual({ agent: "Claude", line: "Needs your password", needsYou: true });
+  await callTool("snapshot", { tabId }, "claude-code");
+  await expect(callTool("click", { tabId, ref: "e2" }, "claude-code")).rejects.toThrow("call wait_for_user");
+  pageAsks = "";
+  expect(await callTool("wait_for_user", { tabId, timeoutSec: 10 }, "claude-code")).toBe("the user is done; continue");
+  expect((await callTool("status")).lines[tabId].needsYou).toBe(false);
 });
 
 test("an unknown ref tells the agent to snapshot again", async () => {
@@ -137,7 +170,7 @@ test("tab_open makes a background tab in the agent's own group", async () => {
   const tab = tabs.find(t => t.id === r.tabId)!;
   expect(tab.active).toBe(false);
   expect(tab.autoDiscardable).toBe(false);
-  expect(groups.get(tab.groupId)).toMatchObject({ title: "Claude · working", color: "orange" });
+  expect(groups.get(tab.groupId)).toMatchObject({ title: "Claude", color: "orange" });
   expect(tabs.find(t => t.id === 1)!.active).toBe(true);
 });
 
@@ -145,7 +178,7 @@ test("work_on_tab wraps a loose tab, and finish puts it back", async () => {
   const before = { ...tabs.find(t => t.id === 2)! };
   const r = await callTool("work_on_tab", { tabId: 2 }, "codex");
   expect(r.mode).toBe("wrapped");
-  expect(groups.get(tabs.find(t => t.id === 2)!.groupId).title).toBe("Codex · working");
+  expect(groups.get(tabs.find(t => t.id === 2)!.groupId).title).toBe("Codex");
   await callTool("finish", { tabId: 2 }, "codex");
   const after = tabs.find(t => t.id === 2)!;
   expect({ groupId: after.groupId, index: after.index }).toEqual({ groupId: before.groupId, index: before.index });
@@ -200,4 +233,14 @@ test("a large reply reaches the caller whole", async () => {
   const text = await callTool("read_text", { tabId: 2, max: 400_000 });
   bigText = undefined;
   expect(text.length).toBe(big.length);
+});
+
+test("work_on_tab on a tab already in an agent group keeps it there", async () => {
+  const { tabId } = await callTool("tab_open", { url: "https://again.test/" }, "claude-code");
+  const groupId = tabs.find(t => t.id === tabId)!.groupId;
+  const before = groups.size;
+  const r = await callTool("work_on_tab", { tabId }, "claude-code");
+  expect(r.agentGroup).toBe(groupId);
+  expect(groups.size).toBe(before);
+  expect(tabs.find(t => t.id === tabId)!.groupId).toBe(groupId);
 });
