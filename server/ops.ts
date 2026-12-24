@@ -61,53 +61,27 @@ function setLine(ctx: Ctx, tabId: number, text: string) {
 const contentIds = new Map<number, string>();
 const diaTabIds = new Map<number, string>();  // Chromium tab id -> Dia's own tab id, so a changing title does not lose the row
 const rowTimers = new Map<number, Timer[]>();
-// Dia's own tab id and the page's content id for a Chromium tab, found once by title.
+// Dia's own tab id and the content pane id for a Chromium tab. The core's diatab finds the content pane
+// whose tabSessionID is the Chromium tab id, in any window, space and profile. No URL and no title count.
 async function rowIds(ctx: Ctx, tabId: number): Promise<{ tab?: string; content?: string } | null> {
   if (!(await hostAvailable())) return null;
   if (!diaTabIds.has(tabId) || !contentIds.has(tabId)) {
-    // One lookup per tab at a time: the title trick below must not run twice at once.
+    // One core lookup per tab at a time: a burst of row signals shares it.
     let p = rowLookups.get(tabId);
-    if (!p) { p = lookUpRow(ctx, tabId).finally(() => rowLookups.delete(tabId)); rowLookups.set(tabId, p); }
-    await p;
+    if (!p) { p = hostCall("diatab", { chromeTabId: tabId }).catch(() => null).finally(() => rowLookups.delete(tabId)); rowLookups.set(tabId, p); }
+    const r: any = await p;
+    if (!r?.tab) return {};
+    diaTabIds.set(tabId, r.tab);
+    contentIds.set(tabId, r.pane);
   }
   return { tab: diaTabIds.get(tabId), content: contentIds.get(tabId) };
 }
-const rowLookups = new Map<number, Promise<void>>();
-// Finds Dia's own tab id for a Chromium tab, never by its title alone: two tabs can share a title
-// (measured: two "The Internet" rows made the title lookup fail, so no signal showed).
-// 1. Dia's scripting model lists every tab of every space with its id and URL. One tab with this URL is the answer.
-// 2. More than one: this tab gets a unique title for a moment, and the scripting model names the tab that has it.
-async function lookUpRow(ctx: Ctx, tabId: number) {
-  const diaTabs = async (titles: boolean): Promise<any[]> =>
-    ((await hostCall("spacetabs", { all: true, titles }).catch(() => [])) as any[]).flatMap(s => s?.tabs ?? []);
-  let id = diaTabIds.get(tabId);
-  if (!id) {
-    const t = await getTab(ctx, tabId).catch(() => null);
-    if (!t) return;
-    const sameUrl = (await diaTabs(false)).filter(x => x.url === t.url);
-    if (sameUrl.length === 1) id = String(sameUrl[0].id);
-    else id = await diaTabByMark(ctx, tabId, () => diaTabs(true));
-    if (!id) return;
-    diaTabIds.set(tabId, id);
-  }
-  const r: any = await hostCall("tabstate", { tab: id }).catch(() => null);
-  const content = /contentID: ([0-9A-F-]{36})/.exec(String(r?.state ?? ""))?.[1];
-  if (content) contentIds.set(tabId, content);
-}
-async function diaTabByMark(ctx: Ctx, tabId: number, diaTabs: () => Promise<any[]>): Promise<string | undefined> {
-  const mark = `dia-bridge ${crypto.randomUUID().slice(0, 8)}`;
-  const set = (expr: string) => cdp(ctx, tabId, "Runtime.evaluate", { returnByValue: true, expression: expr }).catch(() => null);
-  const old: any = await set(`(() => { const o = document.title; document.title = ${JSON.stringify(mark)}; return o; })()`);
-  if (!old) return;
-  try {
-    for (let i = 0; i < 20; i++) {
-      const hit = (await diaTabs()).filter(x => x.title === mark);
-      if (hit.length === 1) return String(hit[0].id);
-      await sleep(100);
-    }
-  } finally {
-    await set(`document.title = ${JSON.stringify(String(old.result?.value ?? ""))}`);
-  }
+const rowLookups = new Map<number, Promise<any>>();
+// The sidebar row of a Chromium tab, for the core's row commands: "id:<Dia tab id>". Throws when Dia has no such tab.
+async function rowRef(ctx: Ctx, tabId: number): Promise<string> {
+  const ids = await rowIds(ctx, tabId);
+  if (!ids?.tab) throw new Error(`Dia has no tab for tab ${tabId}`);
+  return `id:${ids.tab}`;
 }
 // endWithGroup: the core ends the signals when the row leaves its group (Dia sends no event for a removed group).
 async function rowSignal(ctx: Ctx, tabId: number, set: Record<string, unknown>, endWithGroup = false) {
@@ -337,14 +311,14 @@ async function agentGroupFor(ctx: Ctx, tabId: number, windowId: number): Promise
   const g = await call(ctx, "tabs.group", { tabIds: [tabId], createProperties: { windowId } });
   await call(ctx, "tabGroups.update", g, { title: groupTitle(ctx.agent), color: groupColor(ctx.agent) });
   state.agentGroups.set(key, g);
-  sleep(400).then(() => getTab(ctx, tabId)).then(t => setGroupIcon(t.title)).catch(() => {}); // the agent's mark; does not hold up the tool
+  sleep(400).then(() => setGroupIcon(ctx, tabId)).catch(() => {}); // the agent's mark; does not hold up the tool
   return g;
 }
 
 // Gives the group an icon slot; the core then draws the agent's own mark there (Claude, GPT, Gemini).
-async function setGroupIcon(tabTitle: string, icon = "circlesInHexagon") {
+async function setGroupIcon(ctx: Ctx, tabId: number, icon = "circlesInHexagon") {
   if (!(await hostAvailable())) return "skipped: AgentHost not running";
-  try { await hostCall("icon", { tab: tabTitle, icon }); await hostCall("agentlogos", {}).catch(() => {}); return "set"; } catch (e: any) { return `failed: ${e.message}`; }
+  try { await hostCall("icon", { tab: await rowRef(ctx, tabId), icon }); await hostCall("agentlogos", {}).catch(() => {}); return "set"; } catch (e: any) { return `failed: ${e.message}`; }
 }
 
 // Put an agent marker around a tab the user already has, without changing the user's own group.
@@ -362,7 +336,7 @@ async function startWork(ctx: Ctx, tabId: number) {
   }
   if (tab.groupId >= 0) {
     if (!(await hostAvailable())) throw new Error("This tab is inside the user's group. A nested agent group needs the AgentHost tweak, which is not running.");
-    await hostCall("nest", { tab: tab.title });
+    await hostCall("nest", { tab: await rowRef(ctx, tabId) });
     await sleep(400);
     const now = await getTab(ctx, tabId);
     if (now.groupId === tab.groupId) throw new Error("Dia did not make the nested group");
@@ -374,8 +348,7 @@ async function startWork(ctx: Ctx, tabId: number) {
   await call(ctx, "tabGroups.update", rec.agentGroup, { title: groupTitle(ctx.agent), color: groupColor(ctx.agent) });
   state.work.set(tabId, rec);
   await sleep(250);  // let Dia lay out the renamed group before its menu is read
-  rec.icon = await setGroupIcon((await getTab(ctx, tabId)).title);
-  await rowIds(ctx, tabId);  // find the row now, while the title is stable
+  rec.icon = await setGroupIcon(ctx, tabId);
   return rec;
 }
 
@@ -403,10 +376,9 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
     return { tabId, restored: "left the agent's tab open in its group" };
   }
   if (rec.mode === "nested") {
-    const tab = await getTab(ctx, tabId);
     let how = "api";
     if (await hostAvailable()) {
-      try { await hostCall("run", { kind: "group", tab: tab.title, item: "Separate Tabs" }); how = "separate"; } catch { how = "api"; }
+      try { await hostCall("run", { kind: "group", tab: await rowRef(ctx, tabId), item: "Separate Tabs" }); how = "separate"; } catch { how = "api"; }
     }
     await sleep(300);
     const now = await getTab(ctx, tabId);
@@ -723,14 +695,14 @@ export const TOOLS: Tool[] = [
   { name: "sidebar", description: "Read the Dia sidebar as AgentHost sees it: every tab row and how deep it sits in groups. Needs the AgentHost tweak.",
     input: {}, run: () => hostCall("rows") },
   { name: "sidebar_menu", description: "List or run an item in a sidebar menu without showing the menu. kind 'tab' is a tab's menu; kind 'group' is the menu of the group that holds the tab. Leave out item to list items. Needs the AgentHost tweak.",
-    input: { kind: str("tab or group"), tab: str("Title of a sidebar tab"), item: str("Menu item title; use | for alternatives") }, required: ["kind", "tab"],
-    run: (_ctx, a) => a.item ? hostCall("run", { kind: a.kind, tab: a.tab, item: a.item }) : hostCall("items", { kind: a.kind, tab: a.tab }) },
+    input: { kind: str("tab or group"), tabId: num("The tab"), item: str("Menu item title; use | for alternatives") }, required: ["kind", "tabId"],
+    async run(ctx, a) { const tab = await rowRef(ctx, needTab(a)); return a.item ? hostCall("run", { kind: a.kind, tab, item: a.item }) : hostCall("items", { kind: a.kind, tab }); } },
   { name: "group_icon", description: "Set the icon of the group that holds a tab, by icon name (default circlesInHexagon, the dotted ring), or clear it. Needs the AgentHost tweak.",
-    input: { tab: str("Title of a tab in the group"), icon: str("Icon name"), clear: bool("Remove the icon") }, required: ["tab"],
-    run: (_ctx, a) => hostCall("icon", { tab: a.tab, icon: a.icon ?? "circlesInHexagon", clear: !!a.clear }, 10000) },
+    input: { tabId: num("A tab in the group"), icon: str("Icon name"), clear: bool("Remove the icon") }, required: ["tabId"],
+    async run(ctx, a) { return hostCall("icon", { tab: await rowRef(ctx, needTab(a)), icon: a.icon ?? "circlesInHexagon", clear: !!a.clear }, 10000); } },
   { name: "group_icon_names", description: "List the icon names that group_icon accepts: every icon in Dia's icon picker. It opens the picker of the group that holds the tab, hidden, and changes nothing. Needs the AgentHost tweak.",
-    input: { tab: str("Title of a tab in any group") }, required: ["tab"],
-    run: (_ctx, a) => hostCall("iconnames", { tab: a.tab }, 10000) },
+    input: { tabId: num("A tab in any group") }, required: ["tabId"],
+    async run(ctx, a) { return hostCall("iconnames", { tab: await rowRef(ctx, needTab(a)) }, 10000); } },
 ];
 
 export const TOOL_BY_NAME = new Map(TOOLS.map(t => [t.name, t]));
