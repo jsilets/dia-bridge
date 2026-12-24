@@ -155,13 +155,20 @@ Native entry points found (Dia 1.63, unslid addresses):
 - `TabQueryUtilities._tab` (offset 144) reads a `TabModel`. `Identifier<TabModel>` wraps a String, not a UUID: a UUID passed as two words crashed lab2 in `String.hash`.
 - Each `WindowBrowserContextController` (one for each space context of a window, also for a hidden space) holds `tabQueryUtilities`, `tabStoreUtilities` (with `_createTab(TabModel, InsertionLocation)`), `contentPaneControllers` and `contentTabBindingControllers`. A hidden space has no content pane controllers.
 
-Goal 1, load a sleeping tab of a hidden space in place: partly works.
+Goal 2, a new tab with a real Recents row in a hidden space: works.
 
-- `ensureWebContentsCreated` with the hidden context, then `load:initiatorOrigin:`, makes a live page in the hidden space's Chromium browser. No window moved, and the DOM answered `evaluate`.
-- Dia does not bind that page to the tab. When the space shows, `ContentPaneRouter` makes a new `WebContentController` with a fresh `webContentID` and a new page. ADK also ignores the TabSessionID of a live page: it makes a blank one (`wasRestored` false).
-- A tab counts as loaded for Dia only when its space's controller has a content pane controller for it. Dia makes those only for a shown space. The route that makes one for a hidden space is still open.
+- The lab command `createtab` calls `TabStoreUtilities._createTab` (offset 16) on the hidden space's `WindowBrowserContextController`. It gives a `TabModel` with new String ids, and an `InsertionLocation` of `.container(.window(spaceID, windowID))` at `.fromStart(index)`. Both go by pointer (x0, x1), with the closure context in x20.
+- Dia adds the tab to the Recents of the hidden space. The space stays hidden, and `labwatch` printed `seen=0`. Dia's own `_tab` query returns the new model.
+- Dia builds row views only for the shown space. To make a PNG, the lab showed Second in the invisible lab window (alpha 0) and drew the tab strip with `cacheDisplayInRect`. The new tab is the first row. This step is verification only.
+- `URL._unconditionallyBridgeFromObjectiveC` returns the URL (object, `_URLProtocol` witness table) through an indirect result in x8. A plain C call let it write through a random x8, and lab2 crashed later in unrelated code. Use `DPSwiftURL`.
 
-Goal 2, a new tab with a real row in a hidden space: not done. `tabStoreUtilities._createTab` on the hidden space's controller is the next route to test.
+Goal 1, load a sleeping tab of a hidden space in place: works, with one open defect.
+
+- `WindowTabUtilities._createTab(TabCreationOptions)` (offset 80) with `selectionOptions = .loadInBackground` and a `location` in the hidden space makes a new tab. Dia makes a content pane controller for it in the hidden space's controller and loads the page. The space stays hidden. The pane's `tabSessionID` is the loaded Chromium tab.
+- The lab gets `WindowTabUtilities` through the controller's `_windowTabUtilities` (`DynamicDependency`): its `accessor` takes the controller's `dynamicDependencyProvider` as a class-bound existential. The core reads the protocol descriptor from the existential metadata and gets the witness table with `swift_conformsToProtocol`.
+- `tools/lab2/wake-hidden TAB_ID` then puts that page in the sleeping tab. `TabStoreUtilities._moveContent` (offset 128) moves the loaded pane into the sleeping tab, and Dia removes the empty new tab. `WindowTabUtilities._closeContentPanes` (offset 208, `.preserve`, `.programmatic`) closes the old sleeping pane.
+- Result: the tab keeps its id and its place, and has one pane with the live session and the page title. The hidden controller holds the content pane controller. When the space shows, Dia uses that page and does not make a new one. `labwatch` printed `seen=0` for each step.
+- Open defect: `.loadInBackground` still makes the new tab the selected tab of the hidden space. When the space shows, Dia presents that removed tab as an extra "Untitled" row. `_dismissTab`, `_closeUncontainedTabContents` and `_selectTab` did not remove it, and `_selectTab` switches the space.
 
 ## Install the tweak
 
