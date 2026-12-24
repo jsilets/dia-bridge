@@ -837,6 +837,24 @@ __attribute__((visibility("default"))) void DPCoreHandle(NSDictionary *req, DPRe
 static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     DPWantDepth = [req[@"depth"] isKindOfClass:NSNumber.class] ? [req[@"depth"] integerValue] : -1;
     NSString *cmd = req[@"cmd"], *tab = [req[@"tab"] isKindOfClass:NSString.class] ? req[@"tab"] : nil;
+    // Draws a Dia window into a PNG in-process: what the window shows, with nothing raised or moved.
+    // Optional rect {x,y,w,h} in window points, from the top left.
+    if ([cmd isEqualToString:@"render"]) {
+        NSWindow *win = nil;
+        for (NSWindow *w in NSApp.orderedWindows)
+            if (w.isVisible && w.alphaValue > 0.5 && w.frame.size.width > 600 && [w.contentView isKindOfClass:NSView.class]) { win = w; break; }
+        if (!win) return reply(nil, @"no visible Dia window");
+        NSView *v = win.contentView.superview ?: win.contentView;
+        NSRect r = v.bounds;
+        NSDictionary *q = [req[@"rect"] isKindOfClass:NSDictionary.class] ? req[@"rect"] : nil;
+        if (q) r = NSMakeRect([q[@"x"] doubleValue], v.isFlipped ? [q[@"y"] doubleValue] : NSHeight(v.bounds) - [q[@"y"] doubleValue] - [q[@"h"] doubleValue], [q[@"w"] doubleValue], [q[@"h"] doubleValue]);
+        NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:r];
+        if (!rep) return reply(nil, @"could not make a bitmap");
+        [v cacheDisplayInRect:r toBitmapImageRep:rep];
+        NSString *path = [req[@"path"] isKindOfClass:NSString.class] ? req[@"path"] : [NSTemporaryDirectory() stringByAppendingPathComponent:@"dia-render.png"];
+        BOOL ok = [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+        return reply(ok ? @{ @"path": path, @"w": @(rep.pixelsWide), @"h": @(rep.pixelsHigh), @"window": @(win.windowNumber) } : nil, ok ? nil : @"could not write the PNG");
+    }
     if ([cmd isEqualToString:@"rows"]) {
         NSMutableArray *out = [NSMutableArray array];
         for (NSView *row in DPAllTabRows()) {
