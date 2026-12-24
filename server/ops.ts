@@ -44,8 +44,10 @@ const AGENT_NAMES = new Set(["Claude", "Codex", "Gemini", "Cursor", "GPT"]);
 // or a line dia-bridge writes from the action itself. Dia shows it under the tab's title.
 function setLine(ctx: Ctx, tabId: number, text: string) {
   if (state.needs.has(tabId) && !text.startsWith("Needs")) return; // the user's step stays on show until it is done
-  state.lines.set(tabId, { agent: ctx.agent, text: text.replace(/\s+/g, " ").trim().slice(0, 80), at: Date.now() });
-  if (!text.startsWith("Needs")) acting(ctx, tabId);
+  const line = text.replace(/\s+/g, " ").trim().slice(0, 80);
+  state.lines.set(tabId, { agent: ctx.agent, text: line, at: Date.now() });
+  rowLine(ctx, tabId, line, line.startsWith("Needs"));
+  if (!line.startsWith("Needs")) acting(ctx, tabId);
 }
 
 // ---------- Dia's own agent signals on the tab row ----------
@@ -57,18 +59,29 @@ function setLine(ctx: Ctx, tabId: number, text: string) {
 const contentIds = new Map<number, string>();
 const diaTabIds = new Map<number, string>();  // Chromium tab id -> Dia's own tab id, so a changing title does not lose the row
 const rowTimers = new Map<number, Timer[]>();
-async function rowSignal(ctx: Ctx, tabId: number, set: Record<string, unknown>) {
-  if (!(await hostAvailable())) return;
-  const t = await getTab(ctx, tabId).catch(() => null);
-  if (!t) return;
-  let content = contentIds.get(tabId);
-  if (!content || !diaTabIds.has(tabId)) {
+// Dia's own tab id and the page's content id for a Chromium tab, found once by title.
+async function rowIds(ctx: Ctx, tabId: number): Promise<{ tab?: string; content?: string } | null> {
+  if (!(await hostAvailable())) return null;
+  if (!diaTabIds.has(tabId) || !contentIds.has(tabId)) {
+    const t = await getTab(ctx, tabId).catch(() => null);
+    if (!t) return null;
     const r: any = await hostCall("tabstate", { tab: t.title }).catch(() => null);
-    content = /contentID: ([0-9A-F-]{36})/.exec(String(r?.state ?? ""))?.[1];
+    const content = /contentID: ([0-9A-F-]{36})/.exec(String(r?.state ?? ""))?.[1];
     if (content) contentIds.set(tabId, content);
     if (typeof r?.tabID === "string") diaTabIds.set(tabId, r.tabID);
   }
-  await hostCall("agentstatus", { tab: diaTabIds.get(tabId) ?? t.title, content, push: true, set }).catch(() => {});
+  return { tab: diaTabIds.get(tabId), content: contentIds.get(tabId) };
+}
+async function rowSignal(ctx: Ctx, tabId: number, set: Record<string, unknown>) {
+  const ids = await rowIds(ctx, tabId);
+  if (!ids?.tab) return;
+  await hostCall("agentstatus", { tab: ids.tab, content: ids.content, push: true, set }).catch(() => {});
+}
+// The second line of the row. The core keeps it on show through Dia's redraws; empty text clears it.
+async function rowLine(ctx: Ctx, tabId: number, text: string, italic = false) {
+  const ids = await rowIds(ctx, tabId);
+  if (!ids?.tab) return;
+  await hostCall("rowline", { tab: ids.tab, text, status: italic }).catch(() => {});
 }
 function clearRowTimers(tabId: number) { for (const t of rowTimers.get(tabId) ?? []) clearTimeout(t); rowTimers.delete(tabId); }
 function acting(ctx: Ctx, tabId: number) {
@@ -76,7 +89,7 @@ function acting(ctx: Ctx, tabId: number) {
   rowSignal(ctx, tabId, { cursor: true, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: false, doneStickerCount: 0 });
   rowTimers.set(tabId, [
     setTimeout(() => { if (!state.needs.has(tabId)) rowSignal(ctx, tabId, { cursor: false, isAgentWorking: true }); }, 2500),
-    setTimeout(() => { if (!state.needs.has(tabId)) rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false }); }, 120000),
+    setTimeout(() => { if (!state.needs.has(tabId)) { rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false }); rowLine(ctx, tabId, ""); } }, 120000),
   ]);
 }
 function waitingRow(ctx: Ctx, tabId: number, question: string) {
@@ -85,6 +98,7 @@ function waitingRow(ctx: Ctx, tabId: number, question: string) {
 }
 function doneRow(ctx: Ctx, tabId: number) {
   clearRowTimers(tabId);
+  rowLine(ctx, tabId, "");
   rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: true, doneStickerCount: 1 });
 }
 const hostOf = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "the page"; } };
@@ -288,6 +302,7 @@ async function startWork(ctx: Ctx, tabId: number) {
   if (current && (AGENT_NAMES.has(current.title) || [...state.agentGroups.values()].includes(tab.groupId))) {
     const own: WorkRecord = { ...rec, mode: "opened", agentGroup: tab.groupId };
     state.work.set(tabId, own);
+    await rowIds(ctx, tabId);
     return own;
   }
   if (tab.groupId >= 0) {
@@ -305,6 +320,7 @@ async function startWork(ctx: Ctx, tabId: number) {
   state.work.set(tabId, rec);
   await sleep(250);  // let Dia lay out the renamed group before its menu is read
   rec.icon = await setGroupIcon((await getTab(ctx, tabId)).title);
+  await rowIds(ctx, tabId);  // find the row now, while the title is stable
   return rec;
 }
 
@@ -520,6 +536,9 @@ export const TOOLS: Tool[] = [
       state.refs.delete(tabId);
       await sleep(300);
       const t = await waitLoaded(ctx, tabId);
+      // While the page loads, its title can be a bare URL, so the row may not be found yet. Show the line again now.
+      const line = state.lines.get(tabId);
+      if (line && !state.needs.has(tabId)) { rowLine(ctx, tabId, line.text); acting(ctx, tabId); }
       const needsUser = await checkNeeds(ctx, tabId);
       return { tabId, title: t.title, url: t.url, ...(needsUser ? { needsUser } : {}) };
     } },

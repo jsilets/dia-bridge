@@ -878,6 +878,24 @@ static void DPIconNames(NSString *tab, DPReplyBlock reply) {
 
 // A group named after an agent ("Claude", "Codex", "GPT", "Gemini") shows that agent's mark in place
 // of its icon. The marks are Dia's own assets. The OpenAI mark is a template, so Dia tints it.
+// The part of an image that is not transparent, in the image's own points.
+static NSRect DPOpaqueBounds(NSImage *img) {
+    NSInteger w = 256, h = (NSInteger)MAX(1, 256 * img.size.height / MAX(img.size.width, 1));
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+    [img drawInRect:NSMakeRect(0, 0, w, h)];
+    [NSGraphicsContext restoreGraphicsState];
+    NSInteger x0 = w, y0 = h, x1 = -1, y1 = -1;
+    unsigned char *px = rep.bitmapData; NSInteger bpr = rep.bytesPerRow;
+    for (NSInteger y = 0; y < h; y++) for (NSInteger x = 0; x < w; x++)
+        if (px[y * bpr + x * 4 + 3] > 24) { x0 = MIN(x0, x); x1 = MAX(x1, x); y0 = MIN(y0, y); y1 = MAX(y1, y); }
+    if (x1 < 0) return NSMakeRect(0, 0, img.size.width, img.size.height);
+    CGFloat sx = img.size.width / w, sy = img.size.height / h;
+    // Bitmap rows run top down; image points run bottom up.
+    return NSMakeRect(x0 * sx, (h - 1 - y1) * sy, (x1 - x0 + 1) * sx, (y1 - y0 + 1) * sy);
+}
+
 static char DPAgentLogoKey, DPAgentOrigKey;
 static BOOL DPIsAgentLogo(NSImage *img) { return img && objc_getAssociatedObject(img, &DPAgentLogoKey) != nil; }
 static NSImage *DPAgentLogo(NSString *title) {
@@ -897,9 +915,13 @@ static NSImage *DPAgentLogo(NSString *title) {
     NSImage *src = [[NSBundle bundleWithPath:path] imageForResource:where[1]];
     NSImage *img = nil;
     if (src) {
-        // Draw the mark into the 14 x 14 icon box with a small margin; some marks are 320 x 320.
+        // Trim the asset's transparent margin, then fill the 14 x 14 icon box, as Dia's own symbols do.
+        NSRect from = DPOpaqueBounds(src);
         img = [NSImage imageWithSize:NSMakeSize(14, 14) flipped:NO drawingHandler:^BOOL(NSRect r) {
-            [src drawInRect:NSInsetRect(r, 1, 1) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
+            CGFloat k = MIN(NSWidth(r) / NSWidth(from), NSHeight(r) / NSHeight(from));
+            NSSize sz = NSMakeSize(NSWidth(from) * k, NSHeight(from) * k);
+            NSRect to = NSMakeRect(NSMidX(r) - sz.width / 2, NSMidY(r) - sz.height / 2, sz.width, sz.height);
+            [src drawInRect:to fromRect:from operation:NSCompositingOperationSourceOver fraction:1];
             return YES;
         }];
         img.template = [where[2] boolValue];
@@ -1285,6 +1307,72 @@ static NSDictionary *DPTabStateSet(NSView *row, NSDictionary *set, NSString **er
     return @{ @"changed": changed, @"size": @(size), @"state": d };
 }
 
+// ---------- the agent's line under a tab title ----------
+// Dia builds the second line of a row only from its own sources, and rebuilds the row on select,
+// title change and more. So the core keeps the wanted line per Dia tab id and checks twice a second.
+// When the row shows something else, it sets the line again. Clearing removes only our own line.
+typedef void *(*DPStrToNSFn)(uint64_t a, uint64_t b) __attribute__((swiftcall));
+static NSMutableDictionary<NSString *, NSDictionary *> *DPRowLines;   // Dia tab id -> {text, status}
+static NSTimer *DPRowLineTimer;
+
+// The row's current second line, or nil.
+static NSString *DPRowSubtitleNow(NSView *row) {
+    id cv = DPSwiftValue(row, @"coalescedContentView");
+    id subject = DPSwiftValue(DPSwiftValue(cv, @"viewModel"), @"stateSubject");
+    const void *meta = DPSwiftMetadata("5TabUI19TabContentViewModelC5StateV");
+    DPSubjectGet get = (DPSubjectGet)dlsym(RTLD_DEFAULT, "$s7Combine19CurrentValueSubjectC5valuexvg");
+    DPStrToNSFn toNS = (DPStrToNSFn)dlsym(RTLD_DEFAULT, "$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF");
+    if (!subject || !meta || !get || !toNS) return nil;
+    NSArray *f = DPSwiftStructFields(meta)[@"sidebarSubtitle"];
+    const void *optMeta = DPFieldTypeMeta(meta, @"sidebarSubtitle"), *payMeta = optMeta ? ((const void **)optMeta)[2] : NULL;
+    size_t size = DPSwiftSize(meta);
+    if (!f || !payMeta || size < 64 || size > 4096) return nil;
+    size_t off = [f[0] unsignedLongValue];
+    uint8_t *buf = calloc(1, size);
+    get(buf, (__bridge void *)subject);
+    NSString *text = nil;
+    unsigned tag = ((unsigned (*)(const void *, unsigned, const void *))DPVWT(payMeta, 6))(buf + off, 1, payMeta);
+    if (tag == 0) { uint64_t *w = (uint64_t *)(buf + off); text = (__bridge_transfer NSString *)toNS(w[0], w[1]); }
+    ((void (*)(void *, const void *))DPVWT(meta, 1))(buf, meta);
+    free(buf);
+    return text;
+}
+
+static void DPRowLinesTick(void) {
+    for (NSString *tabID in DPRowLines.allKeys) {
+        NSDictionary *want = DPRowLines[tabID];
+        NSView *row = DPTabRowByID(tabID, NULL);
+        if (!row) {
+            // The row is not drawn now (another space, or the tab closed). Keep the line for 10 minutes.
+            NSMutableDictionary *m = [want mutableCopy];
+            if (!m[@"missSince"]) m[@"missSince"] = NSDate.date;
+            if (-[m[@"missSince"] timeIntervalSinceNow] > 600) [DPRowLines removeObjectForKey:tabID]; else DPRowLines[tabID] = m;
+            continue;
+        }
+        if (want[@"missSince"]) { NSMutableDictionary *m = [want mutableCopy]; [m removeObjectForKey:@"missSince"]; DPRowLines[tabID] = want = m; }
+        NSString *now = DPRowSubtitleNow(row), *text = want[@"text"];
+        if ([text isKindOfClass:NSString.class]) {
+            if (![now isEqualToString:text]) { NSString *e = nil; DPTabStateSet(row, @{ @"sidebarSubtitle": text, @"isStatusText": want[@"status"] ?: @NO }, &e); }
+        } else {
+            NSString *mine = want[@"last"];
+            if (mine && [now isEqualToString:mine]) { NSString *e = nil; DPTabStateSet(row, @{ @"sidebarSubtitle": [NSNull null] }, &e); }
+            [DPRowLines removeObjectForKey:tabID];
+        }
+    }
+    if (!DPRowLines.count) { [DPRowLineTimer invalidate]; DPRowLineTimer = nil; }
+}
+
+static void DPSetRowLine(NSString *tabID, NSString *text, BOOL status) {
+    if (!DPRowLines) DPRowLines = [NSMutableDictionary dictionary];
+    NSString *last = [DPRowLines[tabID][@"text"] isKindOfClass:NSString.class] ? DPRowLines[tabID][@"text"] : DPRowLines[tabID][@"last"];
+    DPRowLines[tabID] = text.length ? @{ @"text": text, @"status": @(status) } : @{ @"text": [NSNull null], @"last": last ?: @"" };
+    DPRowLinesTick();
+    if (DPRowLines.count && !DPRowLineTimer) {
+        DPRowLineTimer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { DPRowLinesTick(); }];
+        [NSRunLoop.mainRunLoop addTimer:DPRowLineTimer forMode:NSRunLoopCommonModes];
+    }
+}
+
 static const void *DPClassFieldMeta(Class cls, NSString *field);
 static NSString *DPTypeName(const void *meta);
 typedef void *(*DPStrToNS)(uint64_t a, uint64_t b) __attribute__((swiftcall));
@@ -1543,6 +1631,12 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     // Diagnostic: the class chain above one tab row, with frames. No titles.
     // Diagnostic: the view tree of the header of the group that holds `tab`. Classes and frames only.
+    // {tab: Dia tab id, text (empty clears), status: italic}
+    if ([cmd isEqualToString:@"rowline"]) {
+        if (!tab || !DPTabRowByID(tab, NULL)) return reply(nil, @"no row with that Dia tab id");
+        DPSetRowLine(tab, [req[@"text"] isKindOfClass:NSString.class] ? req[@"text"] : nil, [req[@"status"] boolValue]);
+        return reply(@{ @"lines": @(DPRowLines.count) }, nil);
+    }
     if ([cmd isEqualToString:@"agentlogos"]) { DPInstallAgentLogos(); return reply(@{ @"groups": @(DPApplyAgentLogos()) }, nil); }
     if ([cmd isEqualToString:@"headertree"]) {
         NSView *row = tab ? DPTabRow(tab) : nil;

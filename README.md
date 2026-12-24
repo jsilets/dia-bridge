@@ -93,7 +93,7 @@ The daemon sends the state to the extension, and the extension draws each frame.
 
 ## Agent marks on agent groups
 
-A group named "Claude", "Codex", "GPT" or "Gemini" shows that agent's mark in place of its icon. The marks are Dia's own image assets: the Claude and Gemini marks keep their colors, and the OpenAI mark (Codex, GPT) takes the group's tint. The core draws the mark in each group header and draws it again whenever Dia lays out the group. A group with another name keeps Dia's own icon.
+A group named "Claude", "Codex", "GPT" or "Gemini" shows that agent's mark in place of its icon. The core trims the transparent margin of each asset, so the mark fills the icon box like Dia's own icons. The marks are Dia's own image assets: the Claude and Gemini marks keep their colors, and the OpenAI mark (Codex, GPT) takes the group's tint. The core draws the mark in each group header and draws it again whenever Dia lays out the group. A group with another name keeps Dia's own icon.
 
 ## The line under the tab title
 
@@ -108,7 +108,7 @@ Every agent tab has one short line that says what the agent does there. Each act
 | any action with `intent` | the agent's own words, such as "Checking the vendor portal" |
 | a step for the user | Needs your password |
 
-The agent can pass `intent` on `navigate`, `snapshot`, `click` and `type`. Without it, dia-bridge writes the line from the action, so the line never goes stale. `status` returns the lines. Dia shows a second line on the row only while the tab waits for the user, so today only "Needs your …" appears in the sidebar.
+The agent can pass `intent` on `navigate`, `snapshot`, `click` and `type`. Without it, dia-bridge writes the line from the action, so the line never goes stale. `status` returns the lines, and Dia shows each one as the second line of the agent's tab row. Dia builds that line only from its own sources and clears it when it redraws the row, so the core keeps the wanted line per tab and sets it again within half a second (`rowline`). A line for a row that is not drawn (another space) stays for 10 minutes. `finish` and 2 minutes without an action clear it.
 
 ## Dia's own agent signals on the tab row
 
