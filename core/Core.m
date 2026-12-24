@@ -216,8 +216,10 @@ static void DPInstallExecGate(void) {
     if (m) DPOrigExecJS = method_setImplementation(m, (IMP)DPExecJSGate);
 }
 
+static void DPInstallAgentLogos(void);
 __attribute__((visibility("default"))) NSString *DPCoreInit(const DPHostAPI *api) {
     DPAPI = *api;
+    dispatch_async(dispatch_get_main_queue(), ^{ DPInstallAgentLogos(); });
     DPInstallPopoverHook();
     DPInstallWindowHooks();
     DPInstallExecGate();
@@ -861,6 +863,119 @@ static void DPIconNames(NSString *tab, DPReplyBlock reply) {
     });
 }
 
+#pragma mark - Agent logos on agent groups
+
+// A group named after an agent ("Claude", "Codex", "GPT", "Gemini") shows that agent's mark in place
+// of its icon. The marks are Dia's own assets. The OpenAI mark is a template, so Dia tints it.
+static char DPAgentLogoKey, DPAgentOrigKey;
+static BOOL DPIsAgentLogo(NSImage *img) { return img && objc_getAssociatedObject(img, &DPAgentLogoKey) != nil; }
+static NSImage *DPAgentLogo(NSString *title) {
+    static NSMutableDictionary<NSString *, id> *cache;
+    if (!cache) cache = [NSMutableDictionary dictionary];
+    if (!title.length) return nil;
+    // Bundle, asset, and whether Dia tints it. Claude and Gemini keep their brand colors.
+    NSDictionary *map = @{ @"Claude": @[ @"ARCClients_BaseAssets", @"ClaudeIcon", @NO ],
+                           @"Codex": @[ @"BoostBrowser_TabUI", @"CodingCodex", @YES ],
+                           @"GPT": @[ @"BoostBrowser_TabUI", @"CodingCodex", @YES ],
+                           @"Gemini": @[ @"BoostBrowser_SupertabFrontend", @"GeminiIcon", @NO ] };
+    NSArray *where = map[title];
+    if (!where) return nil;
+    id hit = cache[title];
+    if (hit) return hit == NSNull.null ? nil : hit;
+    NSString *path = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:[where[0] stringByAppendingString:@".bundle"]];
+    NSImage *src = [[NSBundle bundleWithPath:path] imageForResource:where[1]];
+    NSImage *img = nil;
+    if (src) {
+        // Draw the mark into the 14 x 14 icon box with a small margin; some marks are 320 x 320.
+        img = [NSImage imageWithSize:NSMakeSize(14, 14) flipped:NO drawingHandler:^BOOL(NSRect r) {
+            [src drawInRect:NSInsetRect(r, 1, 1) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
+            return YES;
+        }];
+        img.template = [where[2] boolValue];
+        objc_setAssociatedObject(img, &DPAgentLogoKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+    cache[title] = img ?: NSNull.null;
+    return img;
+}
+
+static NSString *DPLabelText(NSView *v) {
+    if ([v respondsToSelector:@selector(stringValue)]) { NSString *t = [(id)v stringValue]; if (t.length) return t; }
+    NSString *t = [v accessibilityLabel] ?: [v accessibilityValue];
+    if ([t isKindOfClass:NSString.class] && t.length) return t;
+    for (NSView *k in v.subviews) { NSString *k2 = DPLabelText(k); if (k2.length) return k2; }
+    return nil;
+}
+
+// The group title next to a group icon view: the label in the same header row.
+static NSString *DPGroupTitleNear(NSView *iconView) {
+    NSView *header = iconView.superview.superview;
+    for (NSView *v in header.subviews)
+        if ([NSStringFromClass(v.class) containsString:@"TruncatingLabel"]) return DPLabelText(v);
+    return nil;
+}
+
+static void DPAgentIcon_setImage(NSImageView *self, SEL _cmd, NSImage *img) {
+    // Keep Dia's own icon, so a group that stops being an agent group gets it back.
+    if (img && !DPIsAgentLogo(img)) objc_setAssociatedObject(self, &DPAgentOrigKey, img, OBJC_ASSOCIATION_RETAIN);
+    if (DPIsAgentLogo(img)) img = objc_getAssociatedObject(self, &DPAgentOrigKey);
+    NSImage *logo = DPAgentLogo(DPGroupTitleNear(self));
+    struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+    ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, _cmd, logo ?: img);
+}
+
+// The icon view of a group header: the visible image view in the 16 x 16 box at the start of the header.
+static NSImageView *DPGroupIconView(NSView *cell) {
+    NSView *found = DPFindView(cell, ^BOOL(NSView *v) {
+        return [v isKindOfClass:NSImageView.class] && !v.isHidden && NSWidth(v.frame) <= 16 && NSWidth(v.superview.frame) == 16 && NSHeight(v.superview.frame) == 16;
+    });
+    return (NSImageView *)found;
+}
+
+static void DPApplyAgentLogo(NSView *cell) {
+    NSImageView *iv = DPGroupIconView(cell);
+    if (!iv) return;
+    Class base = object_getClass(iv);
+    if (![NSStringFromClass(base) hasPrefix:@"DPAgentIcon_"]) {
+        NSString *name = [@"DPAgentIcon_" stringByAppendingString:NSStringFromClass(base)];
+        Class sub = objc_getClass(name.UTF8String);
+        if (!sub) { sub = objc_allocateClassPair(base, name.UTF8String, 0); objc_registerClassPair(sub); }
+        class_replaceMethod(sub, @selector(setImage:), (IMP)DPAgentIcon_setImage, "v@:@");
+        object_setClass(iv, sub);
+    } else {
+        class_replaceMethod(base, @selector(setImage:), (IMP)DPAgentIcon_setImage, "v@:@");
+    }
+    [iv setImage:iv.image];
+}
+
+static NSInteger DPApplyAgentLogos(void) {
+    NSInteger n = 0;
+    for (NSView *cell in DPFindViews(DPDiaTabGroupCell)) { DPApplyAgentLogo(cell); n++; }
+    return n;
+}
+
+// Dia reuses group cells as the sidebar scrolls and changes. Re-apply after each layout of a cell.
+static IMP DPOrigGroupCellLayout;
+static void DPGroupCell_layout(NSView *self, SEL _cmd) {
+    if (DPOrigGroupCellLayout) ((void (*)(id, SEL))DPOrigGroupCellLayout)(self, _cmd);
+    else { struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) }; ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd); }
+    DPApplyAgentLogo(self);
+}
+static void DPInstallAgentLogos(void) {
+    static BOOL done;
+    if (done) return;
+    done = YES;
+    Class c = objc_getClass(DPDiaTabGroupCell);
+    if (!c) return;
+    Method own = NULL;
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    for (unsigned i = 0; i < n; i++) if (method_getName(ms[i]) == @selector(layout)) own = ms[i];
+    free(ms);
+    if (own) DPOrigGroupCellLayout = method_setImplementation(own, (IMP)DPGroupCell_layout);
+    else class_addMethod(c, @selector(layout), (IMP)DPGroupCell_layout, "v@:");
+    DPApplyAgentLogos();
+}
+
 static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply);
 
 // Makes a value safe for NSJSONSerialization. The host writes replies with it, and an
@@ -969,6 +1084,24 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(out, nil);
     }
     // Diagnostic: the class chain above one tab row, with frames. No titles.
+    // Diagnostic: the view tree of the header of the group that holds `tab`. Classes and frames only.
+    if ([cmd isEqualToString:@"agentlogos"]) { DPInstallAgentLogos(); return reply(@{ @"groups": @(DPApplyAgentLogos()) }, nil); }
+    if ([cmd isEqualToString:@"headertree"]) {
+        NSView *row = tab ? DPTabRow(tab) : nil;
+        NSView *group = row ? DPGroupViewOf(row) : nil;
+        NSView *header = group ? (DPFindHeader(group) ?: group) : nil;
+        if (!header) return reply(nil, @"no group for that tab");
+        NSMutableArray *out = [NSMutableArray array];
+        __block void (^walk)(NSView *, NSInteger);
+        __block __weak void (^weakWalk)(NSView *, NSInteger);
+        weakWalk = walk = ^(NSView *v, NSInteger d) {
+            if (d > 7 || out.count > 80) return;
+            [out addObject:[NSString stringWithFormat:@"%@%@ %@%@", [@"" stringByPaddingToLength:d * 2 withString:@" " startingAtIndex:0], NSStringFromClass(v.class), NSStringFromRect(v.frame), v.isHidden ? @" hidden" : @""]];
+            for (NSView *k in v.subviews) weakWalk(k, d + 1);
+        };
+        walk(header, 0);
+        return reply(out, nil);
+    }
     if ([cmd isEqualToString:@"ancestry"]) {
         NSView *row = tab ? DPTabRow(tab) : DPAllTabRows().firstObject;
         if (!row) return reply(nil, @"no row");

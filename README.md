@@ -91,6 +91,10 @@ The dia-bridge logo in Dia's toolbar is a hexagon with three dots. It shows what
 
 The daemon sends the state to the extension, and the extension draws each frame.
 
+## Agent marks on agent groups
+
+A group named "Claude", "Codex", "GPT" or "Gemini" shows that agent's mark in place of its icon. The marks are Dia's own image assets: the Claude and Gemini marks keep their colors, and the OpenAI mark (Codex, GPT) takes the group's tint. The core draws the mark in each group header and draws it again whenever Dia lays out the group. A group with another name keeps Dia's own icon.
+
 ## The line under the tab title
 
 Every agent tab has one short line that says what the agent does there. Each action sets it:

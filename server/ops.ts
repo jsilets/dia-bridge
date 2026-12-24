@@ -226,12 +226,14 @@ async function agentGroupFor(ctx: Ctx, tabId: number, windowId: number): Promise
   const g = await call(ctx, "tabs.group", { tabIds: [tabId], createProperties: { windowId } });
   await call(ctx, "tabGroups.update", g, { title: groupTitle(ctx.agent), color: groupColor(ctx.agent) });
   state.agentGroups.set(key, g);
+  sleep(400).then(() => getTab(ctx, tabId)).then(t => setGroupIcon(t.title)).catch(() => {}); // the agent's mark; does not hold up the tool
   return g;
 }
 
+// Gives the group an icon slot; the core then draws the agent's own mark there (Claude, GPT, Gemini).
 async function setGroupIcon(tabTitle: string, icon = "circlesInHexagon") {
   if (!(await hostAvailable())) return "skipped: AgentHost not running";
-  try { await hostCall("icon", { tab: tabTitle, icon }); return "set"; } catch (e: any) { return `failed: ${e.message}`; }
+  try { await hostCall("icon", { tab: tabTitle, icon }); await hostCall("agentlogos", {}).catch(() => {}); return "set"; } catch (e: any) { return `failed: ${e.message}`; }
 }
 
 // Put an agent marker around a tab the user already has, without changing the user's own group.
