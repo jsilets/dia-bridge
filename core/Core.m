@@ -2867,6 +2867,81 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         free(utils);
         return reply(@{ @"closed": panes }, nil);
     }
+    // Test-lab: TabStoreUtilities._processPendingMutationsSynchronously on controller "ctl": writes pending tab changes now.
+    if ([cmd isEqualToString:@"flushtabs"]) {
+        if (!DPIsLab()) return reply(nil, @"flushtabs works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"flushtabs needs Dia 1.63");
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
+        if (!sv) return reply(nil, @"no controller");
+        uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
+        ((DPFnVoid)DPLabWord(st + 464))((void *)DPLabWord(st + 472));
+        return reply(@{ @"flushed": @YES }, nil);
+    }
+    // Test-lab: TabQueryUtilities._softDeletedWindowIDs (offset 800), and for "window" the item count of
+    // _windowItemIDsAcrossSpaces (offset 688). With "restore": TabStoreUtilities._restoreWindow (offset 320).
+    if ([cmd isEqualToString:@"storewindows"]) {
+        if (!DPIsLab()) return reply(nil, @"storewindows works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"storewindows needs Dia 1.63");
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        Ivar qv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
+        Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
+        if (!qv || !sv) return reply(nil, @"no controller");
+        uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(qv), *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        uint8_t *arr = ((DPFnVoid)DPLabWord(q + 800))((void *)DPLabWord(q + 808));
+        long n = arr ? (long)DPLabWord(arr + 16) : 0; NSMutableArray *ids = [NSMutableArray array];
+        for (long i = 0; i < n && i < 50; i++) [ids addObject:DPLabSwiftStr(DPLabWord(arr + 32 + 16 * i), DPLabWord(arr + 40 + 16 * i)) ?: @"?"];
+        out[@"softDeletedWindows"] = ids;
+        if (req[@"window"]) {
+            DPSwiftStr w = DPSwiftString(req[@"window"]);
+            // OrderedSet<TabItem.ID> comes back in two registers: hash storage, elements array. The count is enough.
+            typedef struct { void *storage, *elements; } DPOSet;
+            typedef DPOSet (*SetFn2)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+            DPOSet os = ((SetFn2)DPLabWord(q + 688))(w.a, w.b, (void *)DPLabWord(q + 696));
+            long ni = os.elements ? (long)DPLabWord((uint8_t *)os.elements + 16) : -1;
+            out[@"windowItems"] = @(ni);
+            NSMutableArray *items = [NSMutableArray array];  // TabItem.ID: String, then the case byte (0 tab, 1 group); stride 24
+            for (long i = 0; i < ni && i < 50; i++) { uint8_t *e = (uint8_t *)os.elements + 32 + 24 * i, tg = 9; DPLabRead(e + 16, &tg, 1); [items addObject:[NSString stringWithFormat:@"%@ %@", tg == 0 ? @"tab" : @"group", DPLabSwiftStr(DPLabWord(e), DPLabWord(e + 8)) ?: @"?"]]; }
+            out[@"items"] = items;
+            if ([req[@"restore"] boolValue]) {
+                DPSwiftStr w2 = DPSwiftString(req[@"window"]);
+                typedef BOOL (*RFn)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+                out[@"restored"] = @(((RFn)DPLabWord(st + 320))(w2.a, w2.b, (void *)DPLabWord(st + 328)));
+            }
+        }
+        return reply(out, nil);
+    }
+    // Test-lab: TabStoreUtilities._moveItems (offset 96): moves tabs into .container(.window(space, window)) at
+    // .fromEnd(0), style .includingLeadingMovedItem. {"ctl", "tabs": [ids], "space": name}
+    if ([cmd isEqualToString:@"moveitems"]) {
+        if (!DPIsLab()) return reply(nil, @"moveitems works only in the lab Dia");
+        if (!DPIsDia163()) return reply(nil, @"moveitems needs Dia 1.63");
+        NSArray *tabs = req[@"tabs"];
+        const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy9TabModels7TabItemO2IDOG");
+        if (!tabs.count || tabs.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 tabs");
+        id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
+        for (id qq in [sw valueForKey:@"appleScriptProfiles"]) if ([[qq valueForKey:@"name"] isEqual:req[@"space"]]) prof = qq;
+        Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;
+        uint8_t *pb = (uint8_t *)(__bridge void *)prof;
+        NSString *spaceID = spv ? DPLabSwiftStr(DPLabWord(pb + ivar_getOffset(spv)), DPLabWord(pb + ivar_getOffset(spv) + 8)) : nil, *windowID = [sw valueForKey:@"windowId"];
+        if (!spaceID || !windowID) return reply(nil, @"no such space");
+        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
+        if (!sv) return reply(nil, @"no controller");
+        uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
+        void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
+        uint8_t *arr = alloc(arrMeta, 32 + 24 * tabs.count, 7);
+        *(uint64_t *)(arr + 16) = tabs.count; *(uint64_t *)(arr + 24) = 2 * tabs.count;
+        for (NSUInteger i = 0; i < tabs.count; i++) { uint8_t *e = arr + 32 + 24 * i; memset(e, 0, 24); DPSwiftStr ts = DPSwiftString(tabs[i]); memcpy(e, &ts, 16); e[16] = 0; }
+        uint8_t loc[64] = { 0 };
+        DPSwiftStr s1 = DPSwiftString(spaceID), s2 = DPSwiftString(windowID);
+        memcpy(loc, &s1, 16); memcpy(loc + 16, &s2, 16); loc[32] = 0;
+        *(int64_t *)(loc + 40) = 0; loc[48] = 1;                              // .fromEnd(0)
+        typedef BOOL (*MoveFn)(void *, void *, void *, uint8_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        BOOL ok = ((MoveFn)DPLabWord(st + 96))(NULL, arr, loc, 0, (void *)DPLabWord(st + 104));
+        return reply(@{ @"moved": @(ok), @"window": windowID, @"spaceID": spaceID }, nil);
+    }
     // Test-lab: the content panes of a tab from TabQueryUtilities._tab: id, tabSessionID, title. It reads
     // only typed fields, never probes words as objects. {"ctl", "tab"}
     if ([cmd isEqualToString:@"tabpanes"]) {

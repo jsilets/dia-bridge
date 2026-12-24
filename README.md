@@ -221,13 +221,23 @@ Goal 2, a new tab with a real Recents row in a hidden space: works.
 - Dia builds row views only for the shown space. To make a PNG, the lab showed Second in the invisible lab window (alpha 0) and drew the tab strip with `cacheDisplayInRect`. The new tab is the first row. This step is verification only.
 - `URL._unconditionallyBridgeFromObjectiveC` returns the URL (object, `_URLProtocol` witness table) through an indirect result in x8. A plain C call let it write through a random x8, and lab2 crashed later in unrelated code. Use `DPSwiftURL`.
 
-Goal 1, load a sleeping tab of a hidden space in place: works, with one open defect.
+Goal 1, load a sleeping tab of a hidden space in place: works.
 
 - `WindowTabUtilities._createTab(TabCreationOptions)` (offset 80) with `selectionOptions = .loadInBackground` and a `location` in the hidden space makes a new tab. Dia makes a content pane controller for it in the hidden space's controller and loads the page. The space stays hidden. The pane's `tabSessionID` is the loaded Chromium tab.
 - The lab gets `WindowTabUtilities` through the controller's `_windowTabUtilities` (`DynamicDependency`): its `accessor` takes the controller's `dynamicDependencyProvider` as a class-bound existential. The core reads the protocol descriptor from the existential metadata and gets the witness table with `swift_conformsToProtocol`.
-- `tools/lab2/wake-hidden TAB_ID` then puts that page in the sleeping tab. `TabStoreUtilities._moveContent` (offset 128) moves the loaded pane into the sleeping tab, and Dia removes the empty new tab. `WindowTabUtilities._closeContentPanes` (offset 208, `.preserve`, `.programmatic`) closes the old sleeping pane.
+- `tools/lab2/wake-hidden TAB_ID` then puts that page in the sleeping tab. `TabStoreUtilities._moveContent` (offset 128) moves the loaded pane into the sleeping tab. In the same main-queue turn, `WindowTabUtilities._closeTabs` (offset 160, `.close`) closes the emptied carrier tab. Then `WindowTabUtilities._closeContentPanes` (offset 208, `.preserve`, `.programmatic`) closes the old sleeping pane.
 - Result: the tab keeps its id and its place, and has one pane with the live session and the page title. The hidden controller holds the content pane controller. When the space shows, Dia uses that page and does not make a new one. `labwatch` printed `seen=0` for each step.
-- Open defect: `.loadInBackground` still makes the new tab the selected tab of the hidden space. When the space shows, Dia presents that removed tab as an extra "Untitled" row. `_dismissTab`, `_closeUncontainedTabContents` and `_selectTab` did not remove it, and `_selectTab` switches the space.
+- `.loadInBackground` makes the carrier tab the selected tab of the hidden space. In the first version, Dia removed the empty carrier tab at the store level, and the space then showed it as an extra "Untitled" row. The carrier tab is still in the store right after the move. So `_closeTabs` can close it through the window, and Dia then updates the selection. `tools/lab2/showcheck` renders the space after it shows: no extra row.
+
+Persistence after a lab relaunch: the tabs survive in Dia's tab store.
+
+- The mock keychain does not block it. Dia opens the same `tabs.db` at each launch and writes to it.
+- Each lab2 launch makes a new window id and does not restore the old window. Every tab is in a `.window(spaceID, windowID)` container, so the old tabs stay in the store under the old window id. This is true for Dia's own tabs too.
+- After a clean quit and a relaunch, `storewindows` lists the 5 tab ids of the old window. `tabpanes` reads the woken tab with its pane and title, and the `createtab` tab with its pane.
+- `moveitems` (`TabStoreUtilities._moveItems`, offset 96) moves those tabs into the space of the new window. The render shows them with no extra row.
+- The live page of a woken tab does not survive a relaunch. The tab keeps its stored title and sleeps, as Dia's own tabs do.
+
+The tab-store lab commands refuse any Dia version but 1.63 (`DPIsDia163`).
 
 ## Install the tweak
 
