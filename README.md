@@ -80,18 +80,16 @@ bun server/cli.ts click --tabId 123 --ref e5
 
 The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. If the repo sits under `~/Documents`, macOS can ask once for Documents access for `bun`.
 
-## The toolbar logo
+## The toolbar icon
 
-The dia-bridge logo in Dia's toolbar is a hexagon with three dots. It shows what agents do:
+The dia-bridge icon in Dia's toolbar has two states:
 
-| State | Logo |
+| State | Icon |
 |---|---|
-| No agent works | Grey and still. |
-| Agents work | Violet. The dots turn. The badge shows the number of agents when there is more than one. |
-| An agent needs you | Amber. It pulses and shows "!". |
-| Work ends | A green check for 2 seconds, then grey. |
+| Standby: no agent holds a tab | Dia's app icon with Dia's agent hand, in grey. |
+| In use: at least one agent holds a tab | The same icon in color. |
 
-The daemon sends the state to the extension, and the extension draws each frame.
+The icon shows no count, no animation and no badge. Each agent tab row shows what its agent does. The daemon sends the state to the extension when it changes. The icon uses Dia's own image assets. Dia shows pinned extension icons only on web pages, not on the home page.
 
 ## Agent marks on agent groups
 
@@ -156,7 +154,7 @@ The bridge checks the page again every 1.5 seconds. When the step is gone, the l
 
 ## No debug bar
 
-The AgentHost tweak starts Dia with `--silent-debugger-extension-api`, so Dia shows no "started debugging this browser" bar. The logo and the agent groups show agent work instead. The tweak also adds `--enable-applescript-javascript`. Relaunch Dia once after `scripts/install-tweak` to apply both flags.
+The AgentHost tweak starts Dia with `--silent-debugger-extension-api`, so Dia shows no "started debugging this browser" bar. The toolbar icon, the agent groups and the tab rows show agent work instead. The tweak also adds `--enable-applescript-javascript`. Relaunch Dia once after `scripts/install-tweak` to apply both flags.
 
 Do not reload the extension with `chrome.runtime.reload()`. Dia then treats it as a plain unpacked extension and turns it off, because developer mode is off. Relaunch Dia to load new extension files.
 
@@ -221,7 +219,17 @@ A lab started with `open -j` is a hidden app, and Dia then lists no windows. Sen
 
 The lab-only core command `panesnap {tab, path, background?, raw?}` renders the content pane with the agent hand, without a screen capture. Chromium draws the web page outside AppKit, so the render shows no page: give a page screenshot as `background`.
 
-The lab extension must point at port 8766 in both `sw.js` and `manifest.json`. Dia keeps a service worker's script in the profile's `Service Worker` folder, so after a change to the lab copy, quit the lab and delete that folder. Otherwise the lab extension can run old code, or connect to the real daemon on 8765.
+The lab extension must point at port 8766 in both `sw-<version>.js` and `manifest.json`.
+
+### A new extension version needs a new worker file name
+
+Dia keeps running the service worker script it registered for a URL. A new extension version with the same script URL does not replace it, and Dia relaunches do not help. Measured in the lab, with a fresh profile: 1.1.0 ran, then the 1.2.0 files went in as `sw.js`, and two relaunches still ran the 1.1.0 code. Dia stored no new script, and `service_worker_registration_info.version` in `Secure Preferences` stayed at 1.1.0. The same 1.2.0 code under a new file name ran at the first relaunch.
+
+The pref decides only whether Dia registers at all. Dia registers when the pref differs from the manifest version. Dia writes the pref only at a first registration, so it stayed at 1.1.0 while the 1.2.0 code ran. A profile whose pref already equals the manifest version registers nothing. Measured in the lab: such a profile ran no worker at all, and a version change made it register at the next launch.
+
+So the worker is `extension/sw-<version>.js`, and the manifest names it. A test checks that the file name, the manifest version and `VERSION` agree. Bump all three together. Do not delete the profile's `Service Worker` folder to fix a stale worker.
+
+A worker that calls `self.registration.update()` itself stops in Dia and does not start again (measured), so the worker does not check for updates on its own.
 
 An unencodable reply (an `NSUUID`, an `ArcSessionID`) once crashed Dia, because `NSJSONSerialization` throws and Dia aborts on an uncaught exception. The core now converts every reply to plain JSON. The host checks the reply too, from host 0.5.
 

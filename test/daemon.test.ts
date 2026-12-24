@@ -348,12 +348,16 @@ test("two tabs with the same URL and title still get the right row", async () =>
     const b = await callTool("tab_open", { url: "https://twin.test/" }, "claude-code");
     for (const id of [a.tabId, b.tabId]) tabs.find(t => t.id === id)!.title = "Twin";
     hostCalls.length = 0;
+    // The hand cursor (cursor: true) is the signal of the tab that acts now. A delayed signal of the
+    // other tab can arrive in between, so this checks the acting call, not the last call.
+    const acting = (from = 0) => statusCalls().slice(from).filter(c => c.set?.cursor === true).map(c => c.tab);
     await callTool("navigate", { tabId: b.tabId, url: "https://twin.test/" }, "claude-code");
     await Bun.sleep(100);
-    expect(statusCalls().at(-1)!.tab).toBe(`DIA-${b.tabId}`);
+    expect(new Set(acting())).toEqual(new Set([`DIA-${b.tabId}`]));
+    const mark = statusCalls().length;
     await callTool("navigate", { tabId: a.tabId, url: "https://twin.test/" }, "claude-code");
     await Bun.sleep(100);
-    expect(statusCalls().at(-1)!.tab).toBe(`DIA-${a.tabId}`);
+    expect(new Set(acting(mark))).toEqual(new Set([`DIA-${a.tabId}`]));
     // The lookup never asks for titles and never changes the page title.
     expect([...new Set(hostCalls.filter(c => c.cmd === "diatab").map(c => c.chromeTabId))].sort()).toEqual([a.tabId, b.tabId].sort());
     expect(hostCalls.some(c => c.cmd === "spacetabs" || c.cmd === "tabstate")).toBe(false);
