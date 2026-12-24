@@ -1,6 +1,8 @@
 // dia-bridge extension: runs tab, group, window and CDP commands for the local dia-bridge daemon.
 // It connects out to ws://127.0.0.1:8765/ws. The daemon accepts only chrome-extension:// origins,
 // so web pages cannot drive it.
+// The file name carries the version (sw-<version>.js), and a new version needs a new file name.
+// Dia keeps running the script it registered for a URL, even after the extension's version changes.
 const VERSION = '1.2.0';
 let ws;
 const events = [];

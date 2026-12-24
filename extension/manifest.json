@@ -13,7 +13,7 @@
     "ws://127.0.0.1:8765/*"
   ],
   "background": {
-    "service_worker": "sw.js"
+    "service_worker": "sw-1.2.0.js"
   },
   "icons": {
     "16": "icons/options/m2-inuse-16.png",
