@@ -244,3 +244,85 @@ test("work_on_tab on a tab already in an agent group keeps it there", async () =
   expect(groups.size).toBe(before);
   expect(tabs.find(t => t.id === tabId)!.groupId).toBe(groupId);
 });
+
+// ---- a fake AgentHost: records the core commands the bridge sends for a tab's row ----
+// Started last, so the tests above run without AgentHost, as before.
+const hostCalls: any[] = [];
+function startFakeHost() {
+  const server = Bun.listen({
+    unix: join(home, "host.sock"),
+    socket: {
+      data(s, chunk) {
+        for (const line of chunk.toString().split("\n").filter(Boolean)) {
+          const req = JSON.parse(line);
+          hostCalls.push(req);
+          if (req.cmd === "pagecursor") cdpLog.push({ method: `host:pagecursor:${req.action}`, params: req });  // its order among the page input
+          const res = req.cmd === "tabstate" ? { tabID: `DIA-${req.tab}`, state: "contentID: 0000AAAA-0000-0000-0000-00000000000A" }
+            : req.cmd === "pagecursor" ? { shown: 1, flight: req.action === "hide" ? 0 : 0.05 } : { ok: true };
+          s.write(JSON.stringify({ id: req.id, ok: true, res }) + "\n");
+        }
+      },
+    },
+  });
+  return server;
+}
+const statusCalls = () => hostCalls.filter(c => c.cmd === "agentstatus");
+
+test("the row signals are kept, and the done check of an agent's own tab ends with its group", async () => {
+  const host = startFakeHost();
+  try {
+    const { tabId } = await callTool("tab_open", { url: "https://kept.test/" }, "claude-code");
+    await callTool("navigate", { tabId, url: "https://kept.test/" }, "claude-code");
+    await Bun.sleep(100);
+    const acting = statusCalls().at(-1);
+    expect(acting).toMatchObject({ keep: true, endWithGroup: false, set: { cursor: true, doneStickerCount: 0, isAgentUnread: false } });
+    expect(acting.tab).toBe("DIA-https://kept.test/");  // the fake names the row by the tab title
+
+    hostCalls.length = 0;
+    await callTool("finish", { tabId }, "claude-code");
+    await Bun.sleep(100);
+    // The tab stays in the agent's group, so the core ends the done check when that group goes away.
+    expect(statusCalls().at(-1)).toMatchObject({ keep: true, endWithGroup: true, set: { isAgentUnread: true, doneStickerCount: 1 } });
+
+    // New work on the tab ends the done check.
+    hostCalls.length = 0;
+    await callTool("navigate", { tabId, url: "https://kept.test/next" }, "claude-code");
+    await Bun.sleep(100);
+    expect(statusCalls().at(-1)).toMatchObject({ keep: true, set: { cursor: true, isAgentUnread: false, doneStickerCount: 0 } });
+  } finally { host.stop(true); }
+});
+
+test("finish on a wrapped tab keeps its done check after its agent group goes away", async () => {
+  const host = startFakeHost();
+  try {
+    await callTool("work_on_tab", { tabId: 2 }, "codex");
+    hostCalls.length = 0;
+    await callTool("finish", { tabId: 2 }, "codex");
+    await Bun.sleep(100);
+    // finish removes the wrapping group itself, so the done check must not end with it.
+    expect(statusCalls().at(-1)).toMatchObject({ keep: true, endWithGroup: false, set: { isAgentUnread: true, doneStickerCount: 1 } });
+  } finally { host.stop(true); }
+});
+
+test("click and type move Dia's agent hand to the element first, and finish hides it", async () => {
+  const host = startFakeHost();
+  try {
+    await callTool("snapshot", { tabId: 2 });
+    cdpLog.length = 0;
+    await callTool("click", { tabId: 2, ref: "e2" });
+    const order = cdpLog.map(c => c.method);
+    expect(order.indexOf("host:pagecursor:click")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("host:pagecursor:click")).toBeLessThan(order.findIndex((m, i) => m === "Input.dispatchMouseEvent" && cdpLog[i].params.type === "mousePressed"));
+    expect(cdpLog.find(c => c.method === "host:pagecursor:click")!.params).toMatchObject({ tab: expect.stringMatching(/^DIA-/), x: 120, y: 210 });
+
+    cdpLog.length = 0;
+    await callTool("type", { tabId: 2, ref: "e1", text: "maria@northwind.test" });
+    const typed = cdpLog.map(c => c.method);
+    expect(typed.indexOf("host:pagecursor:type")).toBeLessThan(typed.indexOf("DOM.focus"));
+    expect(cdpLog.find(c => c.method === "host:pagecursor:type")!.params).toMatchObject({ x: 120, y: 210 });
+
+    hostCalls.length = 0;
+    await callTool("finish", { tabId: 2 });
+    expect(hostCalls.filter(c => c.cmd === "pagecursor").map(c => c.action)).toEqual(["hide"]);
+  } finally { host.stop(true); }
+});

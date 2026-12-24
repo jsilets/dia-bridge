@@ -33,6 +33,8 @@ Status: early. The tab, page and handoff tools pass tests against a fake extensi
 - A menu item holds its menu weakly. The menu must stay alive while the item runs, or the run does nothing.
 - SwiftUI builds the accessibility elements of a hosting view only when the view's `accessibilityEnabled` flag is on. An outside accessibility client turns it on. In a freshly launched Dia the icon picker has no buttons for the core to find. The core sets the flag on the picker's own hosting views, so no outside client is necessary.
 - `chrome.tabGroups` is flat. It cannot nest groups or set an icon ("Unexpected property: 'icon'").
+- Dia fires no `chrome.tabGroups.onRemoved` when a group goes away, for example by "Separate Tabs" or an ungroup.
+- A Chromium window with no Dia window (0 by 0, left by a tab that Dia dropped) makes `tabGroups.query({})` and `tabGroups.get` hang. `tabGroups.query({windowId})` for a real window answers. Measured in the lab, 2026-12-24.
 
 ## Set up
 
@@ -119,9 +121,27 @@ Dia has built-in agent signals on tab rows, made for its own agents. dia-bridge 
 | The agent acts in the tab | a hand cursor |
 | The agent holds the tab between actions (from 2.5 s after its last action, for up to 2 minutes) | a "•••" pill |
 | The tab needs the user | a blue dot and an italic line, such as "Needs your password" |
-| The agent finishes the tab (`finish`) | a blue check, until the user opens the tab |
+| The agent finishes the tab (`finish`) | a blue check, until the agent works on the tab again, the tab closes, or the user removes the agent group |
 
-The core command `agentstatus` writes these values in `TabUI.TabStatusController`, the place where Dia computes the row, so they survive every redraw. It finds field offsets at run time from Swift metadata. If a Dia update renames those types, it returns an error and writes nothing. The bridge finds the row by Dia's own tab id, so a changing page title does not lose it.
+The core command `agentstatus` writes these values in `TabUI.TabStatusController`, the place where Dia computes the row. It finds field offsets at run time from Swift metadata. If a Dia update renames those types, it returns an error and writes nothing. The bridge finds the row by Dia's own tab id, so a changing page title does not lose it.
+
+No signal goes away because the user looked at the tab. Dia clears the done check when the user opens the tab (its unread logic), so the bridge sends each signal with `keep`. The core then keeps the wanted signals per Dia tab id and checks the row twice a second. It reads the row's fields and writes the signals again only when they differ. Dia also draws no done check on the selected row. While the done check is wanted, the core turns off the row's own `isTabSelected` flag. That flag only picks the check and the title fade; the selection highlight and Dia's selection do not change. A kept entry ends when every signal is off or the tab closes. With `endWithGroup`, it also ends when the row leaves its group, because Dia sends no `tabGroups.onRemoved` event. The core command `keptsignals` lists the entries.
+
+## The agent's hand on the page
+
+When an agent clicks or types, Dia's agent hand flies to the element first. `click` and `type` send the core command `pagecursor` with the element's center (from `DOM.getBoxModel`, in CSS pixels). They wait for the flight, at most 600 ms, and then send the input. A click plays Dia's "Pressing" frames, and typing plays the "Typing" frames. `finish` hides the hand. The core also hides it after 8 s without a call. This is only a picture: the real mouse pointer does not move, and the hand takes no clicks (its `hitTest:` returns nil).
+
+| `pagecursor` field | Meaning |
+|---|---|
+| `tab` | Dia's tab id |
+| `x`, `y` | The target point in the page, in CSS pixels from the top left of the web view |
+| `action` | `move`, `click`, `type` or `hide` |
+
+The reply is `{shown, flight}`. `flight` is the flight time in seconds. `shown` is false when no window shows that tab. The core then keeps the target and draws the hand when the user opens the tab.
+
+Dia draws its own hand with `ContentPane.BrowserUseWebCursorView`, which a `ContentPaneBrowserUsePresentation` owns for its own browser-use sessions. That view cannot be made from outside: `-[BrowserUseWebCursorView initWithFrame:]` traps (`EXC_BREAKPOINT`, measured in the lab). Its state (`BrowserUse.BrowserUseCursorState`) lives in Swift values that Dia's stripped binary gives no entry for. So the core draws a view of its own above the web view, with Dia's artwork from `BoostBrowser_SharedAssets.bundle` (`BrowserUseHand/Pointing`, `Pressing`, `Typing`). The hand flies on a gentle arc, like Dia's own cursor.
+
+The page zoom is not taken into account: at a zoom other than 100%, the hand lands off the element.
 
 ## Needs you
 
@@ -186,6 +206,14 @@ So a sleeping tab, or a new tab, in a space that your window does not show needs
 Pinned tabs and favorites belong to the space and show in every window. Everyday tabs belong to one window. Dia's tab menu item "Pin" makes a favorite.
 
 The agent window and a relaunch: Dia restores the agent window at relaunch as a plain visible window. The core keeps the window's identifier in `agent-window.txt`, hides that window when it loads, and closes it before Dia quits.
+
+Start the lab with `open -n -g` and these environment values: `HOME` and `CFFIXED_USER_HOME` set to `~/DiaLab/home`, `DIATWEAKS_DOMAIN=com.diapatches.lab`, and `DIAPATCH_FORCE_INIT=1`. Without `DIAPATCH_FORCE_INIT`, DiaTweaks skips any bundle id other than Dia's own, and AgentHost does not load. Do not set `DIAPATCH_HOME`: with it, AgentHost does not load either. Pass `--user-data-dir`, `--use-mock-keychain` and `--enable-applescript-javascript` as arguments. DiaTweaks keeps its safe-mode state next to its dylib, so the lab and the real Dia share `safe-mode.plist`.
+
+A lab started with `open -j` is a hidden app, and Dia then lists no windows. Send `labquiet` with `unhide: true`: the lab app unhides without activation, and every window stays at alpha 0.
+
+The lab-only core command `panesnap {tab, path, background?, raw?}` renders the content pane with the agent hand, without a screen capture. Chromium draws the web page outside AppKit, so the render shows no page: give a page screenshot as `background`.
+
+The lab extension must point at port 8766 in both `sw.js` and `manifest.json`. Dia keeps a service worker's script in the profile's `Service Worker` folder, so after a change to the lab copy, quit the lab and delete that folder. Otherwise the lab extension can run old code, or connect to the real daemon on 8765.
 
 An unencodable reply (an `NSUUID`, an `ArcSessionID`) once crashed Dia, because `NSJSONSerialization` throws and Dia aborts on an uncaught exception. The core now converts every reply to plain JSON. The host checks the reply too, from host 0.5.
 

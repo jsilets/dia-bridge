@@ -51,11 +51,13 @@ function setLine(ctx: Ctx, tabId: number, text: string) {
 }
 
 // ---------- Dia's own agent signals on the tab row ----------
-// The core writes them where Dia computes the row, so they survive every redraw:
+// The core writes them where Dia computes the row, and keeps them (keep: true): it checks the row
+// twice a second and writes them again when Dia changed them, for example when the user opens the tab.
 //   the agent acts now          -> the hand cursor
 //   the agent holds the tab     -> the "•••" pill (2.5 s after its last action; off after 2 minutes idle)
 //   the tab needs the user      -> the blue dot and an italic line, such as "Needs your password"
-//   the agent finished the tab  -> the done check; Dia clears it when the user opens the tab
+//   the agent finished the tab  -> the done check, until the agent works on the tab again, the tab
+//                                  closes, or the agent group that holds it is removed
 const contentIds = new Map<number, string>();
 const diaTabIds = new Map<number, string>();  // Chromium tab id -> Dia's own tab id, so a changing title does not lose the row
 const rowTimers = new Map<number, Timer[]>();
@@ -72,16 +74,34 @@ async function rowIds(ctx: Ctx, tabId: number): Promise<{ tab?: string; content?
   }
   return { tab: diaTabIds.get(tabId), content: contentIds.get(tabId) };
 }
-async function rowSignal(ctx: Ctx, tabId: number, set: Record<string, unknown>) {
+// endWithGroup: the core ends the signals when the row leaves its group (Dia sends no event for a removed group).
+async function rowSignal(ctx: Ctx, tabId: number, set: Record<string, unknown>, endWithGroup = false) {
   const ids = await rowIds(ctx, tabId);
   if (!ids?.tab) return;
-  await hostCall("agentstatus", { tab: ids.tab, content: ids.content, push: true, set }).catch(() => {});
+  await hostCall("agentstatus", { tab: ids.tab, content: ids.content, push: true, keep: true, endWithGroup, set }).catch(() => {});
+}
+// Whether a finished tab's done check ends with its group: only when the tab stays in an agent group.
+// A tab the agent opened stays in its agent group. In the other modes, finish itself removes that group.
+export function doneEndsWithGroup(mode: string | undefined, groupId: number, agentGroups: Iterable<number>): boolean {
+  if (mode === "opened") return true;
+  if (mode) return false;
+  return groupId >= 0 && [...agentGroups].includes(groupId);
 }
 // The second line of the row. The core keeps it on show through Dia's redraws; empty text clears it.
 async function rowLine(ctx: Ctx, tabId: number, text: string, italic = false) {
   const ids = await rowIds(ctx, tabId);
   if (!ids?.tab) return;
   await hostCall("rowline", { tab: ids.tab, text, status: italic }).catch(() => {});
+}
+// Dia's agent hand on the page, drawn by the core over the shown web view (it draws nothing for a tab
+// the user does not see). It flies to (x, y) in CSS pixels; this waits for the flight, at most 600 ms,
+// so the click lands when the hand arrives. "hide" takes it away; the core also hides it after 8 s idle.
+async function pageCursor(ctx: Ctx, tabId: number, action: "move" | "click" | "type" | "hide", p?: { x: number; y: number }) {
+  const ids = await rowIds(ctx, tabId);
+  if (!ids?.tab) return;
+  const r: any = await hostCall("pagecursor", { tab: ids.tab, action, ...(p ? { x: p.x, y: p.y } : {}) }).catch(() => null);
+  const flight = Number(r?.flight);
+  if (flight > 0) await sleep(Math.min(flight, 0.6) * 1000);
 }
 function clearRowTimers(tabId: number) { for (const t of rowTimers.get(tabId) ?? []) clearTimeout(t); rowTimers.delete(tabId); }
 function acting(ctx: Ctx, tabId: number) {
@@ -96,10 +116,10 @@ function waitingRow(ctx: Ctx, tabId: number, question: string) {
   clearRowTimers(tabId);
   rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: true, waitingQuestion: question });
 }
-function doneRow(ctx: Ctx, tabId: number) {
+function doneRow(ctx: Ctx, tabId: number, endWithGroup = false) {
   clearRowTimers(tabId);
   rowLine(ctx, tabId, "");
-  rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: true, doneStickerCount: 1 });
+  rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: true, doneStickerCount: 1 }, endWithGroup);
 }
 const hostOf = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "the page"; } };
 const quoted = (tabId: number, ref: string) => { const n = state.refNames.get(tabId)?.get(ref); return n ? `"${n.slice(0, 40)}"` : ref; };
@@ -329,7 +349,13 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
   if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
   state.refs.delete(tabId);
   state.lines.delete(tabId);
-  if (rec?.mode !== "hidden") doneRow(ctx, tabId);
+  await pageCursor(ctx, tabId, "hide");
+  // Only an agent's own tab stays in its agent group after finish; the other modes remove that group.
+  // Without a record (finished before), the tab's group counts when it is one of this agent's groups.
+  if (rec?.mode !== "hidden") {
+    const now = rec ? null : await getTab(ctx, tabId).catch(() => null);
+    doneRow(ctx, tabId, doneEndsWithGroup(rec?.mode, now?.groupId ?? -1, state.agentGroups.values()));
+  }
   if (!rec) return { tabId, restored: "nothing to restore" };
   state.work.delete(tabId);
   if (rec.mode === "hidden") {
@@ -555,6 +581,7 @@ export const TOOLS: Tool[] = [
       refuseIfNeeds(tabId);
       setLine(ctx, tabId, a.intent || `Clicking ${quoted(tabId, a.ref)}`);
       const p = await centerOf(ctx, tabId, refNode(tabId, a.ref));
+      await pageCursor(ctx, tabId, "click", p);
       await mouseClick(ctx, tabId, p.x, p.y, a.double ? 2 : 1);
       await sleep(600);
       const needsUser = await checkNeeds(ctx, tabId);
@@ -567,6 +594,8 @@ export const TOOLS: Tool[] = [
       refuseIfNeeds(tabId);
       setLine(ctx, tabId, a.intent || `Typing in ${quoted(tabId, a.ref)}`);
       const backendNodeId = refNode(tabId, a.ref);
+      const at = await hostAvailable() ? await centerOf(ctx, tabId, backendNodeId).catch(() => null) : null;
+      if (at) await pageCursor(ctx, tabId, "type", at);
       await cdp(ctx, tabId, "DOM.focus", { backendNodeId });
       const field = await cdp(ctx, tabId, "Runtime.evaluate", { returnByValue: true,
         expression: "(e => e ? [e.type || '', e.autocomplete || '', e.name || ''].join('|').toLowerCase() : '')(document.activeElement)" });
