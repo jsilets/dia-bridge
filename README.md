@@ -91,6 +91,17 @@ The dia-bridge icon in Dia's toolbar has two states:
 
 The icon shows no count, no animation and no badge. Each agent tab row shows what its agent does. The daemon sends the state to the extension when it changes. The icon uses Dia's own image assets. Dia shows pinned extension icons only on web pages, not on the home page.
 
+## Take over and Stop
+
+Click the dia-bridge icon to see every tab that an agent holds. Each row shows the tab, the agent, and the agent's line. Each row has two buttons:
+
+| Button | What it does |
+|---|---|
+| Take over | The agent loses the tab, and Dia shows the tab to you. Dia can switch to the tab's space. A tab in the hidden agent window first moves to the end of its space, with the page as it is. |
+| Stop | The agent loses the tab, and the tab stays where it is. A tab in the hidden agent window closes, because you cannot see it. |
+
+After either button, every agent call on that tab fails. The error tells the agent to ask you in its chat what to do next. `finish` on that tab does nothing. The list talks to the daemon through the extension's own socket, so a web page cannot send these actions.
+
 ## Agent marks on agent groups
 
 A group named "Claude", "Codex", "GPT" or "Gemini" shows that agent's mark in place of its icon. The core trims the transparent margin of each asset, so the mark fills the icon box like Dia's own icons. The marks are Dia's own image assets: the Claude and Gemini marks keep their colors, and the OpenAI mark (Codex, GPT) takes the group's tint. The core draws the mark in each group header and draws it again whenever Dia lays out the group. A group with another name keeps Dia's own icon.

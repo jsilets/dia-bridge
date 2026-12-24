@@ -3220,6 +3220,18 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab: the content panes of a tab from TabQueryUtilities._tab: id, tabSessionID, title. It reads
     // only typed fields, never probes words as objects. {"ctl", "tab"}
     // The Dia tab id and content pane id for a Chromium tab id: {"chromeTabId"}. Read-only; works outside the lab.
+    // Take over: the user clicked "Take over" in the toolbar list, so the user's window shows the tab.
+    // Dia's scripting focus selects the tab by Dia id and shows its space. Only that click calls this.
+    if ([cmd isEqualToString:@"showtab"]) {
+        id sw = nil, p = nil, t = nil;
+        if (!DPFindScriptTab(req[@"tab"], &sw, &p, &t)) return reply(nil, @"no such tab in the user's window");
+        DPFocusScript(t);
+        DPAfter(0.5, ^{
+            reply(@{ @"space": [[sw valueForKey:@"activeProfile"] valueForKey:@"name"] ?: @"",
+                     @"shown": @([[[sw valueForKey:@"activeTab"] valueForKey:@"tabId"] isEqual:req[@"tab"]]) }, nil);
+        });
+        return;
+    }
     if ([cmd isEqualToString:@"diatab"]) {
         if (!DPIsDia163()) return reply(nil, @"diatab needs Dia 1.63");
         if (![req[@"chromeTabId"] isKindOfClass:NSNumber.class]) return reply(nil, @"chromeTabId is required");

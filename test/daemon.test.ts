@@ -22,6 +22,14 @@ const cdpLog: any[] = [];
 let ext: WebSocket;
 let emptyProfile: WebSocket;
 const emptyCalls: string[] = [];
+const emptyTabs: any[] = [];
+// The toolbar list: the extension sends {event: "panel"} and the daemon answers {panel: rid}.
+const panelWaits = new Map<number, (m: any) => void>();
+let panelSeq = 0;
+function panel(op: string, tabId?: number): Promise<any> {
+  const rid = ++panelSeq;
+  return new Promise(resolve => { panelWaits.set(rid, resolve); ext.send(JSON.stringify({ event: "panel", rid, op, tabId })); });
+}
 
 function tabsCall(path: string, args: any[]): any {
   const [a, b] = args;
@@ -71,7 +79,14 @@ beforeAll(async () => {
     const { id, cmd, arg } = JSON.parse(String(e.data));
     const path = cmd === "call" ? arg[0] : cmd;
     emptyCalls.push(path);
-    const empty: Record<string, any> = { "tabs.query": [], "tabGroups.query": [], "windows.getAll": [] };
+    const empty: Record<string, any> = { "tabs.query": [], "tabGroups.query": [], "windows.getAll": [{ id: 77, focused: false }] };
+    // This profile has one window, 77, with no tabs until the bridge makes one there.
+    const a = arg?.[1]?.[0];
+    const mine = typeof a === "number" ? emptyTabs.find(t => t.id === a) : undefined;
+    if (path === "tabs.create" && a?.windowId === 77) { const t = { id: 900 + emptyTabs.length, title: a.url, url: a.url, groupId: -1, index: 0, windowId: 77, active: true, status: "complete" }; emptyTabs.push(t); emptyProfile.send(JSON.stringify({ id, ok: true, res: t })); return; }
+    if (mine && path === "tabs.get") { emptyProfile.send(JSON.stringify({ id, ok: true, res: mine })); return; }
+    if (mine && path === "tabs.update") { Object.assign(mine, arg[1][1]); emptyProfile.send(JSON.stringify({ id, ok: true, res: mine })); return; }
+    if (mine && path === "tabs.remove") { emptyTabs.splice(emptyTabs.indexOf(mine), 1); emptyProfile.send(JSON.stringify({ id, ok: true })); return; }
     // Dia answers tabs.get for a tab of another profile too. Its window is not in this profile.
     const leaked = path === "tabs.get" ? tabs.find(t => t.id === arg[1][0]) : undefined;
     if (leaked) emptyProfile.send(JSON.stringify({ id, ok: true, res: leaked }));
@@ -83,7 +98,9 @@ beforeAll(async () => {
   await Bun.sleep(50);
   ext = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers: { Origin: "chrome-extension://fakeid" } } as any);
   ext.onmessage = e => {
-    const { id, cmd, arg } = JSON.parse(String(e.data));
+    const msg = JSON.parse(String(e.data));
+    if (msg.panel !== undefined) { panelWaits.get(msg.panel)?.(msg); panelWaits.delete(msg.panel); return; }
+    const { id, cmd, arg } = msg;
     try {
       let res: any = "ok";
       if (cmd === "call") res = tabsCall(arg[0], arg[1]);
@@ -271,7 +288,8 @@ function startFakeHost(store?: (req: any) => any) {
             if (t) { const g = nextGroup++; groups.set(g, { id: g, title: "", color: "grey" }); t.groupId = g; }
           }
           const res = req.cmd === "diatab" ? { tab: `DIA-${req.chromeTabId}`, pane: `PANE-${req.chromeTabId}`, window: "WIN-A" }
-            : req.cmd === "pagecursor" ? { shown: 1, flight: req.action === "hide" ? 0 : 0.05 } : { ok: true };
+            : req.cmd === "pagecursor" ? { shown: 1, flight: req.action === "hide" ? 0 : 0.05 }
+            : req.cmd === "showtab" ? { shown: true, space: "Work" } : { ok: true };
           s.write(JSON.stringify({ id: req.id, ok: true, res }) + "\n");
         }
       },
@@ -497,5 +515,88 @@ test("open_in_space with space and url makes a background tab in a hidden space,
     const cmds = hostCalls.map(c => c.cmd);
     expect(cmds.some(c => /cover|shownwindow|agentspace|movecontent|closepanes|select/.test(c))).toBe(false);
     expect(cmds).toContain("flushtabs");
+  } finally { host.stop(true); }
+});
+
+// ---- the toolbar list: the user takes a tab back ----
+
+test("Stop in the toolbar list ends the agent's work, keeps the tab, and refuses the agent after", async () => {
+  const host = startFakeHost();
+  try {
+    const { tabId } = await callTool("tab_open", { url: "https://stop.test/" }, "claude-code");
+    await callTool("navigate", { tabId, url: "https://stop.test/a", intent: "Checking the order" }, "claude-code");
+    const listed = await panel("list");
+    expect(listed.ok).toBe(true);
+    expect(listed.res.tabs.find((t: any) => t.tabId === tabId)).toMatchObject({ agent: "Claude", line: "Checking the order", hidden: false, needsYou: false });
+
+    hostCalls.length = 0;
+    expect(await panel("stop", tabId)).toMatchObject({ ok: true, res: { tabId, stopped: true } });
+    await Bun.sleep(100);
+    expect((await panel("list")).res.tabs.some((t: any) => t.tabId === tabId)).toBe(false);
+    // Every agent signal goes from the row. No done check: the agent did not finish.
+    expect(statusCalls().at(-1)).toMatchObject({ tab: `DIA-${tabId}`, set: { cursor: false, isAgentWorking: false, isWaitingForUser: false, doneStickerCount: 0 } });
+    expect(tabs.some(t => t.id === tabId)).toBe(true);
+
+    await expect(callTool("navigate", { tabId, url: "https://stop.test/b" }, "claude-code")).rejects.toThrow(`The user stopped your work on tab ${tabId}`);
+    await expect(callTool("snapshot", { tabId }, "claude-code")).rejects.toThrow("Do not retry");
+    expect(await callTool("finish", { tabId }, "claude-code")).toEqual([{ tabId, restored: "nothing: the user stopped this tab" }]);
+  } finally { host.stop(true); }
+});
+
+test("Take over in the toolbar list shows the tab, and the agent may not act on it or close it", async () => {
+  const host = startFakeHost();
+  try {
+    const { tabId } = await callTool("tab_open", { url: "https://take.test/" }, "codex");
+    hostCalls.length = 0;
+    expect(await panel("takeover", tabId)).toMatchObject({ ok: true, res: { tabId, took: true, shown: true, space: "Work" } });
+    expect(hostCalls.filter(c => c.cmd === "showtab")).toEqual([expect.objectContaining({ tab: `DIA-${tabId}` })]);
+    await expect(callTool("click", { tabId, ref: "e1" }, "codex")).rejects.toThrow(`The user took over tab ${tabId}`);
+    await expect(callTool("tab_close", { tabId }, "codex")).rejects.toThrow("took over");
+    expect(tabs.some(t => t.id === tabId)).toBe(true);
+    expect((await panel("takeover", tabId))).toMatchObject({ ok: false, err: "No agent holds this tab" });
+  } finally { host.stop(true); }
+});
+
+test("Take over moves a hidden agent window tab into its space with the live page, then shows it", async () => {
+  const store = fakeStore();
+  const agentTab = (id: number) => tabs.find(t => t.id === id)?.windowId === 13;
+  const host = startFakeHost(req => {
+    if (req.cmd === "agentspace") return { chromeWindowId: 13 };
+    if (req.cmd === "diatab" && agentTab(req.chromeTabId)) return { tab: "AGENT-TAB", pane: "AGENT-PANE", window: "WIN-AGENT" };
+    if (req.cmd === "movecontent" && req.pane === "AGENT-PANE") {
+      store.second.find(t => t.id === req.tab)!.panes.unshift({ pane: "AGENT-PANE", tabSessionID: tabs.find(t => t.windowId === 13)!.id });
+      return { moved: true };
+    }
+    if (req.cmd === "wtutab") return { called: req.at };
+    return store.handler(req);
+  });
+  try {
+    const { tabId } = await callTool("open_in_space", { space: "Second", url: "https://hidden.test/", background: true }, "claude-code");
+    expect((await panel("list")).res.tabs.find((t: any) => t.tabId === tabId)).toMatchObject({ hidden: true, space: "Second" });
+    hostCalls.length = 0;
+    expect(await panel("takeover", tabId)).toMatchObject({ ok: true, res: { tabId, took: true } });
+    const made = hostCalls.find(c => c.cmd === "bgtab");
+    expect(made).toMatchObject({ window: "WIN-A", space: "Second", url: "about:blank", index: 1 });
+    expect(hostCalls.find(c => c.cmd === "movecontent")).toMatchObject({ pane: "AGENT-PANE", tab: "CARRIER-1" });
+    expect(hostCalls.find(c => c.cmd === "closepanes")).toMatchObject({ panes: ["PANE-1"] });
+    expect(hostCalls.find(c => c.cmd === "wtutab")).toMatchObject({ window: "WIN-AGENT", tab: "AGENT-TAB", at: 256 });
+    const steps = hostCalls.map(c => c.cmd).filter(c => ["bgtab", "movecontent", "closepanes", "flushtabs", "wtutab", "showtab"].includes(c));
+    expect(steps).toEqual(["bgtab", "movecontent", "closepanes", "flushtabs", "wtutab", "showtab"]);
+    expect(hostCalls.find(c => c.cmd === "showtab")).toMatchObject({ tab: "CARRIER-1" });
+    // The space now holds the same Chromium page, and the blank page is gone.
+    expect(store.second.find(t => t.id === "CARRIER-1")!.panes).toEqual([{ pane: "AGENT-PANE", tabSessionID: tabId }]);
+    expect(tabs.some(t => t.id === tabId)).toBe(true);
+    await expect(callTool("navigate", { tabId, url: "https://hidden.test/b" }, "claude-code")).rejects.toThrow("took over");
+  } finally { host.stop(true); }
+});
+
+test("a new tab goes to the profile that owns its window, also a window the daemon has not seen", async () => {
+  const host = startFakeHost(req => (req.cmd === "agentspace" ? { chromeWindowId: 77 } : undefined));
+  try {
+    const r = await callTool("open_in_space", { space: "Other", url: "https://other.test/", background: true }, "claude-code");
+    expect(r).toMatchObject({ where: "hidden agent window", url: "https://other.test/" });
+    expect(emptyTabs.map(t => t.id)).toContain(r.tabId);
+    await callTool("finish", { tabId: r.tabId }, "claude-code");
+    expect(emptyTabs.some(t => t.id === r.tabId)).toBe(false);
   } finally { host.stop(true); }
 });

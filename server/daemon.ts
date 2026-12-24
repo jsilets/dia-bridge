@@ -4,7 +4,7 @@
 //  - <support>/daemon.sock       MCP servers and the CLI send tool calls here (mode 0600)
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { DAEMON_SOCK, EXT_PORT, SUPPORT } from "./paths";
-import { onExtEvent, state, TOOL_BY_NAME, type Ext } from "./ops";
+import { onExtEvent, panelList, state, stopTab, takeOver, TOOL_BY_NAME, type Ext } from "./ops";
 
 type Conn = { ws: any; version: string; id: string };
 const conns = new Set<Conn>();
@@ -117,7 +117,11 @@ async function route(cmd: string, arg: any, timeoutMs: number): Promise<any> {
     if (!groupOwner.has(gid)) await route("call", ["tabGroups.query", [{}]], 5000);
     c = groupOwner.get(gid);
   }
-  if (!c && path === "tabs.create" && typeof q?.windowId === "number") c = windowOwner.get(q.windowId);
+  if (!c && path === "tabs.create" && typeof q?.windowId === "number") {
+    // A window the daemon has not seen (such as the agent window of another profile): ask every profile.
+    if (!windowOwner.has(q.windowId)) await route("call", ["windows.getAll", [{}]], 5000);
+    c = windowOwner.get(q.windowId);
+  }
   if (!c) c = await preferred(cs);
   const res = await send(c, cmd, arg, timeoutMs);
   learn(c, path, res);
@@ -181,6 +185,7 @@ Bun.serve({
       const msg = JSON.parse(String(raw));
       const c: Conn = (ws as any).conn;
       if (msg.event === "hello") { c.version = msg.version ?? "0"; c.id = msg.id ?? ""; sendUi(c); return; }
+      if (msg.event === "panel") { panel(msg).then(r => ws.send(JSON.stringify({ panel: msg.rid, ...r }))); return; }
       if (msg.event) { onExtEvent(msg); return; }
       const p = pending.get(msg.id);
       if (!p) return;
@@ -205,9 +210,7 @@ setInterval(async () => {
   }
 }, 2000);
 
-// ---------- toolbar logo ----------
-// Every extension connection draws the logo from this state: idle, working (with an agent count),
-// need (a handoff waits for the user) or done (work just ended; the extension shows it for 2 s).
+// ---------- toolbar icon ----------
 // The toolbar icon has two states: "inuse" while any agent holds a tab (also while it waits for the
 // user), otherwise "standby". Each tab row shows the detail. The daemon sends the state when it changes.
 let ui = { mode: "standby" };
@@ -224,6 +227,19 @@ setInterval(() => {
   ui = next;
   for (const c of conns) sendUi(c);
 }, 300);
+
+// ---------- the toolbar list ----------
+// The extension's toolbar list asks for the agent tabs, and sends the user's "Take over" and "Stop".
+// Only the extension can send these: the socket accepts chrome-extension:// origins only.
+async function panel(msg: any): Promise<{ ok: boolean; res?: any; err?: string }> {
+  const ctx = { ext, agent: "user" };
+  try {
+    if (msg.op === "list") return { ok: true, res: await panelList(ctx) };
+    if (msg.op === "takeover") return { ok: true, res: await takeOver(ctx, Number(msg.tabId)) };
+    if (msg.op === "stop") return { ok: true, res: await stopTab(ctx, Number(msg.tabId)) };
+    return { ok: false, err: `unknown panel op ${msg.op}` };
+  } catch (e: any) { return { ok: false, err: e?.message ?? String(e) }; }
+}
 
 // ---------- client socket ----------
 // Bun's socket.write sends only what fits now and returns the byte count, so keep the rest

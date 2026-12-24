@@ -22,8 +22,10 @@ export const state = {
   needs: new Map<number, { agent: string; reason: string; since: number }>(), // tabs that wait for the user's own hands
   lines: new Map<number, { agent: string; text: string; at: number }>(),      // the line under each agent tab's title
   refNames: new Map<number, Map<string, string>>(),  // tabId -> ref -> what the element says, for the line
+  taken: new Map<number, { agent: string; how: "took over" | "stopped"; at: number }>(), // tabs the user took back in the toolbar list
 };
-type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened" | "hidden"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string };
+// space: for a tab in the hidden agent window, the space it belongs to, so "Take over" can move it there.
+type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened" | "hidden"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string; space?: string };
 
 export function agentLabel(agent: string): string {
   const a = agent.toLowerCase();
@@ -130,6 +132,12 @@ function doneRow(ctx: Ctx, tabId: number, endWithGroup = false) {
   rowLine(ctx, tabId, "");
   rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: true, doneStickerCount: 1 }, endWithGroup);
 }
+function clearRow(ctx: Ctx, tabId: number) {
+  clearRowTimers(tabId);
+  state.needs.delete(tabId);
+  rowLine(ctx, tabId, "");
+  rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: false, doneStickerCount: 0 });
+}
 const hostOf = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "the page"; } };
 const quoted = (tabId: number, ref: string) => { const n = state.refNames.get(tabId)?.get(ref); return n ? `"${n.slice(0, 40)}"` : ref; };
 const intent = { type: "string", description: "Optional: what you are doing, in a few words, such as \"Filling the vendor form\". Dia shows it under the tab title." };
@@ -200,13 +208,23 @@ function refuseIfNeeds(tabId: number) {
 const call = (ctx: Ctx, path: string, ...args: unknown[]) => ctx.ext.call("call", [path, args]);
 const getTab = (ctx: Ctx, tabId: number) => call(ctx, "tabs.get", tabId);
 
-function needTab(args: any): number {
+// allowTaken: finish and wait_for_user still accept a tab the user took back.
+function needTab(args: any, allowTaken = false): number {
   const id = Number(args.tabId);
   if (!Number.isInteger(id)) throw new Error("tabId is required (get it from tabs_list or tab_open)");
+  if (!allowTaken) refuseIfTaken(id);
   return id;
+}
+function refuseIfTaken(tabId: number) {
+  const t = state.taken.get(tabId);
+  if (!t) return;
+  throw new Error(t.how === "took over"
+    ? `The user took over tab ${tabId}. It is the user's tab now. Do not act on it. Ask the user in your chat what to do next.`
+    : `The user stopped your work on tab ${tabId}. Do not retry it. Ask the user in your chat what to do next.`);
 }
 
 async function cdp(ctx: Ctx, tabId: number, method: string, params: object = {}) {
+  refuseIfTaken(tabId);
   if (state.stopped) throw new Error("Stopped: the user clicked OK on Dia's debug bar. Do not retry. Ask the user to run `dia-bridge resume` if they want agents back.");
   if (!state.attached.has(tabId)) {
     await ctx.ext.call("attach", tabId);
@@ -352,7 +370,8 @@ async function startWork(ctx: Ctx, tabId: number) {
   return rec;
 }
 
-async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
+// mark "done" shows Dia's done check on the row. "clear" removes every agent signal: the user took the tab back.
+async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean, mark: "done" | "clear" = "done") {
   const rec = state.work.get(tabId);
   if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
   state.refs.delete(tabId);
@@ -360,7 +379,8 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
   await pageCursor(ctx, tabId, "hide");
   // Only an agent's own tab stays in its agent group after finish; the other modes remove that group.
   // Without a record (finished before), the tab's group counts when it is one of this agent's groups.
-  if (rec?.mode !== "hidden") {
+  if (mark === "clear") clearRow(ctx, tabId);
+  else if (rec?.mode !== "hidden") {
     const now = rec ? null : await getTab(ctx, tabId).catch(() => null);
     doneRow(ctx, tabId, doneEndsWithGroup(rec?.mode, now?.groupId ?? -1, state.agentGroups.values()));
   }
@@ -468,7 +488,7 @@ async function openInSpace(ctx: Ctx, a: any) {
     const windowId = await agentWindowFor(a.space);
     const tab = await call(ctx, "tabs.create", { windowId, url: a.url, active: true });
     await call(ctx, "tabs.update", tab.id, { autoDiscardable: false });
-    state.work.set(tab.id, { agent: ctx.agent, mode: "hidden", originalGroup: -1, index: tab.index, windowId, agentGroup: -1 });
+    state.work.set(tab.id, { agent: ctx.agent, mode: "hidden", originalGroup: -1, index: tab.index, windowId, agentGroup: -1, space: a.space });
     const done = await waitLoaded(ctx, tab.id);
     return { tabId: tab.id, space: a.space, where: "hidden agent window", url: done.url };
   }
@@ -491,6 +511,85 @@ async function openInSpace(ctx: Ctx, a: any) {
   state.work.set(tab.id, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
   const done = await waitLoaded(ctx, tab.id);
   return { tabId: tab.id, space: a.space, where: "new tab in the agent's group", url: done.url };
+}
+
+// ---------- the toolbar list: the user takes a tab back ----------
+// The list in the dia-bridge toolbar icon shows every tab an agent holds. "Take over" gives the tab to the
+// user and shows it. "Stop" ends the agent's work on the tab and leaves the tab where it is. After either,
+// every agent call on that tab fails with a message that tells the agent to ask the user.
+
+export async function panelList(ctx: Ctx) {
+  const rows = await Promise.all([...state.work.entries()].map(async ([tabId, rec]) => {
+    const tab = await getTab(ctx, tabId).catch(() => null);
+    if (!tab) return null;
+    const need = state.needs.get(tabId);
+    return {
+      tabId, agent: agentLabel(rec.agent), title: tab.title || hostOf(tab.url), host: hostOf(tab.url), favIconUrl: tab.favIconUrl ?? "",
+      line: need ? `Needs your ${need.reason.replace(/^an? /, "")}` : state.lines.get(tabId)?.text ?? "",
+      needsYou: !!need, hidden: rec.mode === "hidden", space: rec.space ?? "",
+    };
+  }));
+  return { stopped: !!state.stopped, tabs: rows.filter(Boolean) };
+}
+
+// A tab in the hidden agent window lives only in that window. Its page moves into a new tab at the end of
+// its space, in the user's window, with the page as it is (same Chromium tab, same form fields and scroll).
+async function moveToSpace(ctx: Ctx, tabId: number, spaceName: string): Promise<string> {
+  const from: any = await hostCall("diatab", { chromeTabId: tabId });
+  if (!from?.pane) throw new Error("Dia has no tab for this page");
+  const space = (await spaceTabs()).find((s: any) => s.space === spaceName);
+  if (!space) throw new Error(`no space named ${spaceName}`);
+  const forTab = space.tabs.find((t: any) => !t.pinned && !t.favorite)?.id ?? space.tabs[0]?.id;
+  if (!forTab) throw new Error(`${spaceName} has no tab, so dia-bridge cannot find its tab store`);
+  const made: any = await hostCall("bgtab", { window: space.window, forTab, space: spaceName, url: "about:blank", index: space.tabs.length });
+  const moved: any = await hostCall("movecontent", { window: space.window, forTab, pane: from.pane, tab: made.tab, index: 0 });
+  if (!moved.moved) {
+    await hostCall("wtutab", { window: space.window, forTab, at: 256, tab: made.tab }).catch(() => {});
+    throw new Error("Dia did not move the page into the space");
+  }
+  await hostCall("closepanes", { window: space.window, forTab, panes: [made.pane], behavior: 0, source: 4 }).catch(() => {});
+  await hostCall("flushtabs", { window: space.window, forTab }).catch(() => {});
+  // The empty tab left in the agent window closes. The user never sees that window.
+  await hostCall("wtutab", { window: from.window, forTab: from.tab, at: 256, tab: from.tab }).catch(() => {});
+  diaTabIds.set(tabId, made.tab);
+  contentIds.set(tabId, from.pane);
+  return made.tab;
+}
+
+function letGo(tabId: number, agent: string, how: "took over" | "stopped") {
+  state.taken.set(tabId, { agent, how, at: Date.now() });
+  state.work.delete(tabId);
+}
+
+export async function takeOver(ctx: Ctx, tabId: number) {
+  const rec = state.work.get(tabId);
+  if (!rec) throw new Error("No agent holds this tab");
+  let diaTab: string | undefined;
+  if (rec.mode === "hidden") {
+    if (!rec.space) throw new Error("dia-bridge does not know the space of this tab");
+    if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
+    state.refs.delete(tabId);
+    state.lines.delete(tabId);
+    diaTab = await moveToSpace(ctx, tabId, rec.space);
+    clearRow(ctx, tabId);
+    letGo(tabId, rec.agent, "took over");
+  } else {
+    await finishWork(ctx, tabId, false, "clear");
+    letGo(tabId, rec.agent, "took over");
+    diaTab = (await rowIds(ctx, tabId))?.tab;
+  }
+  if (!diaTab) throw new Error("Dia has no tab for this page");
+  const shown: any = await hostCall("showtab", { tab: diaTab });
+  return { tabId, took: true, shown: !!shown?.shown, space: shown?.space ?? "" };
+}
+
+export async function stopTab(ctx: Ctx, tabId: number) {
+  const rec = state.work.get(tabId);
+  if (!rec) throw new Error("No agent holds this tab");
+  // finishWork closes a tab of the hidden agent window, because the user cannot see it.
+  const r = await finishWork(ctx, tabId, false, "clear");
+  letGo(tabId, rec.agent, "stopped");
+  return { tabId, stopped: true, restored: r.restored };
 }
 
 // ---------- the tools ----------
@@ -572,9 +671,9 @@ export const TOOLS: Tool[] = [
     } },
   { name: "finish", description: "End work on a tab: detach, and put the tab back exactly where it was. Without tabId, finishes every tab this agent touched.",
     input: { tabId: num("One tab, or leave out for all"), closeOpened: bool("Also close tabs the agent opened (default false)") }, async run(ctx, a) {
-      const ids = a.tabId != null ? [needTab(a)] : [...state.work.entries()].filter(([, r]) => r.agent === ctx.agent).map(([id]) => id);
+      const ids = a.tabId != null ? [needTab(a, true)] : [...state.work.entries()].filter(([, r]) => r.agent === ctx.agent).map(([id]) => id);
       const out = [];
-      for (const id of ids) out.push(await finishWork(ctx, id, !!a.closeOpened));
+      for (const id of ids) out.push(state.taken.has(id) ? { tabId: id, restored: `nothing: the user ${state.taken.get(id)!.how} this tab` } : await finishWork(ctx, id, !!a.closeOpened));
       return out;
     } },
   { name: "navigate", description: "Load a URL in a tab and wait for it.", input: { tabId: num("Tab"), url: str("URL"), intent }, required: ["tabId", "url"], async run(ctx, a) {
@@ -694,9 +793,13 @@ export const TOOLS: Tool[] = [
   { name: "wait_for_user", description: "Wait until a tab no longer needs the user (dia-bridge clears it when the page moves on). Call it after an action returns needsUser.",
     input: { tabId: num("The tab"), timeoutSec: num("Default 600") }, required: ["tabId"],
     async run(_ctx, a) {
-      const tabId = needTab(a);
+      const tabId = needTab(a, true);
       const end = Date.now() + (a.timeoutSec ?? 600) * 1000;
-      while (Date.now() < end) { if (!state.needs.has(tabId)) return "the user is done; continue"; await sleep(500); }
+      while (Date.now() < end) {
+        if (state.taken.has(tabId)) refuseIfTaken(tabId);
+        if (!state.needs.has(tabId)) return "the user is done; continue";
+        await sleep(500);
+      }
       return "still waiting: the user has not finished";
     } },
   { name: "handoff_wait", description: "Wait until the user marks a handoff as done.", input: { token: str("From handoff"), timeoutSec: num("Default 600") }, required: ["token"],
