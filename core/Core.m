@@ -1052,6 +1052,18 @@ static NSDictionary *DPSwiftStructFields(const void *meta) {
 static const void *DPFieldTypeMeta(const void *meta, NSString *field);
 typedef struct { uint64_t a, b; } DPSwiftStr;
 // A +1 Swift String made from an NSString, with Foundation's own bridge.
+// Foundation.URL from an NSURL. The bridge returns the URL (two words) through an indirect result
+// pointer in x8, so a plain C call that expects x0/x1 lets it write through a random x8.
+typedef struct { void *obj, *wt; } DPURLValue;
+static BOOL DPSwiftURL(NSURL *u, DPURLValue *out) {
+    typedef void (*Bridge)(__attribute__((swift_indirect_result)) void *, void *) __attribute__((swiftcall));
+    Bridge b = (Bridge)dlsym(RTLD_DEFAULT, "$s10Foundation3URLV36_unconditionallyBridgeFromObjectiveCyACSo5NSURLCSgFZ");
+    if (!b || !u) return NO;
+    uint64_t buf[8] = { 0 };
+    b(buf, (__bridge void *)u);
+    out->obj = (void *)buf[0]; out->wt = (void *)buf[1];
+    return YES;
+}
 static DPSwiftStr DPSwiftString(NSString *s) {
     static DPSwiftStr (*bridge)(void *);
     if (!bridge) bridge = dlsym(RTLD_DEFAULT, "$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ");
@@ -1783,6 +1795,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         if ([req[@"what"] isEqual:@"sidebar"]) {
             for (NSView *up = row; up; up = up.superview) { [chain addObject:[NSString stringWithFormat:@"%@ %.0fx%.0f", NSStringFromClass(up.class), up.bounds.size.width, up.bounds.size.height]]; if (up.bounds.size.width < 600 && up.bounds.size.height > 300) v = up; }
         }
+        if (req[@"upto"]) for (NSView *up = row; up; up = up.superview) if ([NSStringFromClass(up.class) isEqual:req[@"upto"]]) { v = up; break; }  // first ancestor of that class
         if ([req[@"what"] isEqual:@"window"]) v = DPLabMainWindow().contentView;
         if (!v) return reply(nil, @"no view");
         [v layoutSubtreeIfNeeded];
@@ -2159,6 +2172,97 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(out, nil);
     }
     if ([cmd isEqualToString:@"ensurelog"]) return reply(DPEnsureLog ?: @[], nil);
+    // Test-lab: makes a new Recents tab in any space of the first window through Dia's own tab store,
+    // TabStoreUtilities._createTab(TabModel, InsertionLocation), on that space's WindowBrowserContextController.
+    // {"from": a tab id in that space to copy, "space": space name, "url"}. The copy gets a new tab id, a new
+    // content pane id, the url, and no TabSessionID. Old references in the copy are leaked on purpose (lab only).
+    if ([cmd isEqualToString:@"createtab"]) {
+        if (!DPIsLab()) return reply(nil, @"createtab works only in the lab Dia");
+        id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
+        for (id q in [sw valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) prof = q;
+        Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;  // SpaceID wraps a String
+        uint8_t *pb = (uint8_t *)(__bridge void *)prof;
+        NSString *spaceID = spv ? DPLabSwiftStr(DPLabWord(pb + ivar_getOffset(spv)), DPLabWord(pb + ivar_getOffset(spv) + 8)) : nil, *windowID = [sw valueForKey:@"windowId"];
+        if (![spaceID isKindOfClass:NSString.class] || !windowID) return reply(nil, @"no such space");
+        id ctls = DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers");
+        typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        uint8_t *model = calloc(1, 1024); id ctl = nil;
+        for (int i = 0; i < 8 && !ctl; i++) {
+            id c = DPLabStep(ctls, [NSString stringWithFormat:@"{%d", i]);
+            Ivar qv = c ? class_getInstanceVariable(object_getClass(c), "tabQueryUtilities") : NULL;
+            if (!qv) continue;
+            uint8_t *q = (uint8_t *)(__bridge void *)c + ivar_getOffset(qv);
+            DPSwiftStr tid = DPSwiftString(req[@"from"]);
+            memset(model, 0, 1024);
+            ((TabFn)DPLabWord(q + 144))(model, tid.a, tid.b, (void *)DPLabWord(q + 152));
+            if (DPLabWord(model + 8)) ctl = c;  // Optional<TabModel>: a non-empty id string means .some
+        }
+        if (!ctl) { free(model); return reply(nil, @"no controller knows that tab"); }
+        // New content pane: a copy of the first pane, with a new id, the url, and no TabSessionID.
+        const void *paneMeta = DPSwiftMetadata("9TabModels19TabContentPaneModelV");
+        size_t stride = *(size_t *)((uint8_t *)((void **)paneMeta)[-1] + 0x48);
+        void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
+        uint8_t *oldKeys = (uint8_t *)DPLabWord(model + 48), *oldVals = (uint8_t *)DPLabWord(model + 56);
+        if (!oldKeys || !oldVals || DPLabWord(oldVals + 16) < 1) { free(model); return reply(nil, @"tab has no content pane"); }
+        if ([req[@"dry"] boolValue]) {  // Shows the URL words of the source pane and of the new URL, and writes nothing.
+            struct { void *a, *b; } u = { 0 };
+            DPSwiftURL([NSURL URLWithString:req[@"url"] ?: @"https://example.org/"], (DPURLValue *)&u);
+            NSString *(^w)(void *) = ^(void *p) { Dl_info di = { 0 }; dladdr(p, &di); return [NSString stringWithFormat:@"%p %s %s", p, di.dli_fname ? strrchr(di.dli_fname, '/') + 1 : "-", di.dli_sname ?: "-"]; };
+            void *oa = (void *)DPLabWord(oldVals + 48), *ob = (void *)DPLabWord(oldVals + 56);
+            free(model);
+            return reply(@{ @"old": @[ w(oa), w(ob), NSStringFromClass(object_getClass((__bridge id)oa)) ?: @"?" ], @"new": @[ w(u.a), w(u.b), NSStringFromClass(object_getClass((__bridge id)u.a)) ?: @"?" ] }, nil);
+        }
+        NSString *paneID = NSUUID.UUID.UUIDString, *tabID = NSUUID.UUID.UUIDString;
+        uint8_t *keys = alloc(*(void **)oldKeys, 32 + 16, 7);
+        *(uint64_t *)(keys + 16) = 1; *(uint64_t *)(keys + 24) = 2;
+        DPSwiftStr ps = DPSwiftString(paneID); memcpy(keys + 32, &ps, 16);
+        uint8_t *vals = alloc(*(void **)oldVals, 32 + stride, 7);
+        *(uint64_t *)(vals + 16) = 1; *(uint64_t *)(vals + 24) = 2;
+        uint8_t *pane = vals + 32;
+        ((void *(*)(void *, void *, const void *))DPVWT(paneMeta, 2))(pane, oldVals + 32, paneMeta);  // initializeWithCopy
+        DPSwiftStr ps2 = DPSwiftString(paneID); memcpy(pane, &ps2, 16);
+        if (req[@"url"]) {
+            DPURLValue u = { 0 };
+            if (!DPSwiftURL([NSURL URLWithString:req[@"url"]], &u) || !u.obj || !u.wt) { free(model); return reply(nil, @"bad url"); }
+            memcpy(pane + 16, &u, 16);                  // variant .webContent(TabWebContentModel): url
+            memset(pane + 32, 0, 16);                   // title: nil
+        }
+        memset(pane + 104, 0, 8); pane[112] = 1;        // tabSessionID: nil
+        DPSwiftStr ts = DPSwiftString(tabID); memcpy(model, &ts, 16);
+        *(void **)(model + 48) = keys; *(void **)(model + 56) = vals;
+        // InsertionLocation: parent .container(.window(spaceID, windowID)) at 0, position .fromStart(0) at 40.
+        uint8_t loc[64] = { 0 };
+        DPSwiftStr s1 = DPSwiftString(spaceID), s2 = DPSwiftString(windowID);
+        memcpy(loc, &s1, 16); memcpy(loc + 16, &s2, 16); loc[32] = 0;
+        *(int64_t *)(loc + 40) = [req[@"index"] longValue]; loc[48] = 0;
+        Ivar sv = class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities");
+        uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
+        typedef void (*CreateFn)(void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        ((CreateFn)DPLabWord(st + 16))(model, loc, (void *)DPLabWord(st + 24));
+        return reply(@{ @"tab": tabID, @"pane": paneID, @"space": req[@"space"], @"spaceID": spaceID, @"window": windowID }, nil);
+    }
+    // Test-lab diagnostic: the cases of an enum type, payload cases first, with payload types.
+    // {"type": mangled name, "path": [field names from a struct type]}.
+    if ([cmd isEqualToString:@"enuminfo"]) {
+        if (!DPIsLab()) return reply(nil, @"enuminfo works only in the lab Dia");
+        const void *m = DPSwiftMetadata([req[@"type"] UTF8String]);
+        for (NSString *k in req[@"path"] ?: @[]) m = [k isEqual:@"?"] ? (m ? ((const void **)m)[2] : NULL) : DPFieldTypeMeta(m, k);
+        if (!m) return reply(nil, @"no type");
+        uintptr_t kind = *(uintptr_t *)m;
+        if (kind != 0x201 && kind != 0x202) return reply(DPTypeInfo(m), nil);
+        const uint8_t *desc = ((const uint8_t **)m)[1], *fd = DPRel(desc + 16);
+        uint32_t npay = *(const uint32_t *)(desc + 20) & 0xFFFFFF, nempty = *(const uint32_t *)(desc + 24);
+        const void *(*get)(const char *, size_t, const void *, const void *const *) = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
+        NSMutableArray *cases = [NSMutableArray array];
+        uint16_t recSize = fd ? *(const uint16_t *)(fd + 10) : 0; uint32_t nrec = fd ? *(const uint32_t *)(fd + 12) : 0;
+        for (uint32_t i = 0; i < nrec; i++) {
+            const uint8_t *rec = fd + 16 + i * recSize;
+            const char *name = DPRel(rec + 8); const uint8_t *type = DPRel(rec + 4);
+            const void *pm = type ? get((const char *)type, DPMangledLen(type), desc, (const void *const *)((const void **)m + 2)) : NULL;
+            [cases addObject:[NSString stringWithFormat:@"%u %s%@", i, name ?: "?", pm ? [NSString stringWithFormat:@" (%@ size=%zu)", DPTypeName(pm), DPSwiftSize(pm)] : @""]];
+        }
+        return reply(@{ @"type": DPTypeName(m), @"size": @(DPSwiftSize(m)), @"payloadCases": @(npay), @"emptyCases": @(nempty), @"cases": cases }, nil);
+    }
     // Test-lab diagnostic: String-typed ivars of an object (two words) and the String keys of
     // Dictionary ivars whose key type is a String wrapper. {"root", "tab", "path", "strings": [...], "dicts": [...]}
     if ([cmd isEqualToString:@"strfields"]) {

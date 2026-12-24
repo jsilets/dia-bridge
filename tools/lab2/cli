@@ -1,3 +1,3 @@
 #!/bin/sh
 # The dia-bridge CLI against the lab2 daemon only.
-cd /Users/josh/.t3/worktrees/GitHub/t3-149b9d03-bbdb9072e0c7651a/dia-bridge && DIA_BRIDGE_HOME="$HOME/DiaLab2/home/Library/Application Support/dia-bridge" DIA_BRIDGE_PORT=8767 DIA_BRIDGE_AGENT=lab2 exec bun server/cli.ts "$@"
+cd /Users/josh/.t3/worktrees/GitHub/t3-149b9d03-bbdb9072e0c7651a/dia-bridge-lab2 && DIA_BRIDGE_HOME="$HOME/DiaLab2/home/Library/Application Support/dia-bridge" DIA_BRIDGE_PORT=8767 DIA_BRIDGE_AGENT=lab2 exec bun server/cli.ts "$@"
