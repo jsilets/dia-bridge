@@ -480,6 +480,9 @@ export const TOOLS: Tool[] = [
   { name: "group_icon", description: "Set the icon of the group that holds a tab, by icon name (default circlesInHexagon, the dotted ring), or clear it. Needs the AgentHost tweak.",
     input: { tab: str("Title of a tab in the group"), icon: str("Icon name"), clear: bool("Remove the icon") }, required: ["tab"],
     run: (_ctx, a) => hostCall("icon", { tab: a.tab, icon: a.icon ?? "circlesInHexagon", clear: !!a.clear }, 10000) },
+  { name: "group_icon_names", description: "List the icon names that group_icon accepts: every icon in Dia's icon picker. It opens the picker of the group that holds the tab, hidden, and changes nothing. Needs the AgentHost tweak.",
+    input: { tab: str("Title of a tab in any group") }, required: ["tab"],
+    run: (_ctx, a) => hostCall("iconnames", { tab: a.tab }, 10000) },
 ];
 
 export const TOOL_BY_NAME = new Map(TOOLS.map(t => [t.name, t]));
