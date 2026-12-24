@@ -250,7 +250,7 @@ test("work_on_tab on a tab already in an agent group keeps it there", async () =
 // ---- a fake AgentHost: records the core commands the bridge sends for a tab's row ----
 // Started last, so the tests above run without AgentHost, as before.
 const hostCalls: any[] = [];
-function startFakeHost() {
+function startFakeHost(store?: (req: any) => any) {
   const server = Bun.listen({
     unix: join(home, "host.sock"),
     socket: {
@@ -259,6 +259,10 @@ function startFakeHost() {
           const req = JSON.parse(line);
           hostCalls.push(req);
           if (req.cmd === "pagecursor") cdpLog.push({ method: `host:pagecursor:${req.action}`, params: req });  // its order among the page input
+          // A fake tab store (open_in_space tests) answers first. Its errors come back as Dia's errors.
+          let own: any;
+          try { own = store?.(req); } catch (e: any) { s.write(JSON.stringify({ id: req.id, ok: false, err: e.message }) + "\n"); continue; }
+          if (own !== undefined) { s.write(JSON.stringify({ id: req.id, ok: true, res: own }) + "\n"); continue; }
           // Dia's own ids: the fake names a tab DIA-<Chromium id> and its content pane PANE-<Chromium id>.
           // diatab finds them by the pane's tabSessionID, which is the Chromium tab id.
           if (req.cmd === "diatab" && !tabs.some(t => t.id === req.chromeTabId)) { s.write(JSON.stringify({ id: req.id, ok: false, err: "no Dia tab holds that Chromium tab" }) + "\n"); continue; }
@@ -390,5 +394,104 @@ test("a row command refuses when Dia has no tab for the Chromium tab", async () 
   const host = startFakeHost();
   try {
     await expect(callTool("group_icon", { tabId: 999999 }, "claude-code")).rejects.toThrow("Dia has no tab for tab 999999");
+  } finally { host.stop(true); }
+});
+
+// ---- a fake Dia tab store: the user's window shows Work; the space Second is hidden ----
+// Dia's own tab ids are strings. A pane gets a Chromium page (tabSessionID) on the second look after
+// bgtab, as Dia loads a background tab a moment later. The Chromium window of Second is 12.
+function fakeStore() {
+  const second = [{ id: "SLEEP-1", url: "https://sleep.test/", panes: [{ pane: "OLD-P", tabSessionID: null as number | null }] }];
+  let looks = 0, n = 0;
+  const find = (id: string) => second.find(t => t.id === id);
+  const handler = (req: any): any => {
+    switch (req.cmd) {
+      case "spacetabs": return [
+        { window: "WIN-A", space: "Work", shown: true, windowNumber: 1, tabs: tabs.filter(t => t.windowId === 9).map(t => ({ id: `DIA-${t.id}`, url: t.url })) },
+        { window: "WIN-A", space: "Second", shown: false, windowNumber: 1, tabs: second.map(t => ({ id: t.id, url: t.url, pinned: false, favorite: false })) }];
+      case "bgtab": {
+        const id = `CARRIER-${++n}`, pane = `PANE-${n}`;
+        second.splice(req.index, 0, { id, url: req.url, panes: [{ pane, tabSessionID: null }] });
+        looks = 0;
+        return { tab: id, pane, space: req.space };
+      }
+      case "tabpanes": {
+        const t = find(req.tab);
+        if (!t) throw new Error("no such tab in that controller");
+        const p = t.panes.find(p => p.tabSessionID == null && p.pane.startsWith("PANE-"));
+        if (p && ++looks >= 2) {  // Dia made the page: a Chromium tab in Second's window
+          const c: Tab = { id: nextTab++, title: t.url, url: t.url, groupId: -1, index: 0, windowId: 12, active: false, status: "complete" };
+          tabs.push(c); p.tabSessionID = c.id;
+        }
+        return { tab: t.id, panes: t.panes };
+      }
+      case "movecontent": {
+        const from = second.find(t => t.panes.some(p => p.pane === req.pane))!, to = find(req.tab)!;
+        to.panes.unshift(...from.panes.splice(0));
+        if (req.closeTab) second.splice(second.findIndex(t => t.id === req.closeTab), 1);
+        return { moved: true, closedTab: req.closeTab };
+      }
+      case "closepanes": for (const t of second) t.panes = t.panes.filter(p => !req.panes.includes(p.pane)); return { closed: req.panes };
+      case "flushtabs": return { flushed: true };
+      case "diatab": {
+        for (const t of second) for (const p of t.panes) if (p.tabSessionID === req.chromeTabId) return { tab: t.id, pane: p.pane, window: "WIN-A" };
+        return undefined;
+      }
+    }
+    return undefined;
+  };
+  return { second, handler };
+}
+
+test("open_in_space wakes a sleeping tab of a hidden space in place, with no extra row and no space switch", async () => {
+  const store = fakeStore();
+  const host = startFakeHost(store.handler);
+  try {
+    hostCalls.length = 0;
+    const r = await callTool("open_in_space", { diaTabId: "SLEEP-1" }, "claude-code");
+    expect(r.where).toBe("your tab, loaded in place");
+    expect(tabs.find(t => t.id === r.tabId)).toMatchObject({ windowId: 12, url: "https://sleep.test/" });
+    // One row in Second: the user's tab, with the loaded pane only. The carrier is gone.
+    expect(store.second.map(t => t.id)).toEqual(["SLEEP-1"]);
+    expect(store.second[0].panes).toEqual([{ pane: "PANE-1", tabSessionID: r.tabId }]);
+    const cmds = hostCalls.map(c => c.cmd);
+    expect(cmds.filter(c => ["bgtab", "movecontent", "closepanes", "flushtabs", "createtab"].includes(c))).toEqual(["bgtab", "movecontent", "closepanes", "flushtabs"]);
+    expect(hostCalls.find(c => c.cmd === "bgtab")).toMatchObject({ window: "WIN-A", forTab: "SLEEP-1", space: "Second", url: "https://sleep.test/", index: 1 });
+    expect(hostCalls.find(c => c.cmd === "movecontent")).toMatchObject({ pane: "PANE-1", tab: "SLEEP-1", closeTab: "CARRIER-1" });
+    expect(hostCalls.find(c => c.cmd === "closepanes")).toMatchObject({ panes: ["OLD-P"], behavior: 0 });
+    // Nothing that shows a space or covers the window.
+    expect(cmds.some(c => /cover|shownwindow|agentspace|select/.test(c))).toBe(false);
+
+    // The second call finds the page that is now loaded and makes no new tab.
+    hostCalls.length = 0;
+    const again = await callTool("open_in_space", { diaTabId: "SLEEP-1" }, "claude-code");
+    expect(again).toMatchObject({ tabId: r.tabId, where: "your tab, already loaded" });
+    expect(hostCalls.some(c => c.cmd === "bgtab")).toBe(false);
+
+    // The agent's row signals go to the user's own Dia tab id.
+    hostCalls.length = 0;
+    await callTool("navigate", { tabId: r.tabId, url: "https://sleep.test/" }, "claude-code");
+    await Bun.sleep(100);
+    expect(statusCalls().at(-1)).toMatchObject({ tab: "SLEEP-1", keep: true });
+  } finally { host.stop(true); }
+});
+
+test("open_in_space with space and url makes a background tab in a hidden space, in the agent's group", async () => {
+  const store = fakeStore();
+  const host = startFakeHost(store.handler);
+  try {
+    hostCalls.length = 0;
+    const r = await callTool("open_in_space", { space: "Second", url: "https://new.test/" }, "claude-code");
+    expect(r).toMatchObject({ space: "Second", where: "new tab in the agent's group", url: "https://new.test/", diaTabId: "CARRIER-1" });
+    const t = tabs.find(t => t.id === r.tabId)!;
+    expect(t.windowId).toBe(12);
+    expect(groups.get(t.groupId)).toMatchObject({ title: "Claude", color: "orange" });
+    expect(t.autoDiscardable).toBe(false);
+    // Dia's own tab, after the user's tabs of Second; no carrier move and no space switch.
+    expect(store.second.map(x => x.id)).toEqual(["SLEEP-1", "CARRIER-1"]);
+    expect(hostCalls.find(c => c.cmd === "bgtab")).toMatchObject({ window: "WIN-A", forTab: "SLEEP-1", space: "Second", url: "https://new.test/", index: 1 });
+    const cmds = hostCalls.map(c => c.cmd);
+    expect(cmds.some(c => /cover|shownwindow|agentspace|movecontent|closepanes|select/.test(c))).toBe(false);
+    expect(cmds).toContain("flushtabs");
   } finally { host.stop(true); }
 });

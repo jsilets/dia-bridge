@@ -431,19 +431,68 @@ async function covered<T>(target: { space?: string; tab?: string }, windowNumber
   }
 }
 
+// ---------- Dia's own tab store (core commands, Dia 1.63) ----------
+// The core calls Dia's tab store for the window and the profile that hold a known tab ("forTab"),
+// so it never needs to show the space. A new tab goes in as Dia's own "open in background" tab.
+type Panes = { pane: string; tabSessionID: number | null }[];
+const tabPanes = async (window: string, forTab: string, tab: string): Promise<Panes> =>
+  ((await hostCall("tabpanes", { window, forTab, tab })) as any).panes ?? [];
+
+// Waits until Dia gives the pane a Chromium page (its tabSessionID is the Chromium tab id) and the extension knows that tab.
+async function loadedPane(ctx: Ctx, window: string, forTab: string, tab: string, timeoutMs = 10000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const p = (await tabPanes(window, forTab, tab).catch(() => [] as Panes)).find(p => typeof p.tabSessionID === "number");
+    if (p && await getTab(ctx, p.tabSessionID!).catch(() => null)) return p as { pane: string; tabSessionID: number };
+    await sleep(300);
+  }
+  throw new Error("Dia did not load a page for the new tab in time");
+}
+
+// A sleeping tab of any space wakes in place: Dia opens a background carrier tab with the same URL and
+// loads it, the core moves the loaded pane into the sleeping tab and closes the carrier in the same turn
+// (so the space keeps one row and its selection), then closes the old sleeping pane. The tab keeps its id.
+async function wakeNative(ctx: Ctx, space: any, diaTab: any) {
+  const window = space.window, forTab = diaTab.id;
+  const old = await tabPanes(window, forTab, diaTab.id);
+  const live = old.find(p => typeof p.tabSessionID === "number");
+  if (live && await getTab(ctx, live.tabSessionID!).catch(() => null)) return { tabId: live.tabSessionID!, woke: false };
+  const index = space.tabs.findIndex((t: any) => t.id === diaTab.id);
+  const carrier: any = await hostCall("bgtab", { window, forTab, space: space.space, url: diaTab.url, index: index + 1 });
+  const loaded = await loadedPane(ctx, window, forTab, carrier.tab);
+  const moved: any = await hostCall("movecontent", { window, forTab, pane: loaded.pane, tab: diaTab.id, index: 0, closeTab: carrier.tab });
+  if (!moved.moved) throw new Error("Dia did not move the loaded page into the tab");
+  if (old.length) await hostCall("closepanes", { window, forTab, panes: old.map(p => p.pane), behavior: 0, source: 4 });
+  await hostCall("flushtabs", { window, forTab }).catch(() => {});
+  return { tabId: loaded.tabSessionID, woke: true };
+}
+
+// A new tab in a space the user does not see: Dia's own background tab, at the end of the space's Recents.
+async function newTabNative(ctx: Ctx, space: any, url: string) {
+  const forTab = space.tabs.find((t: any) => !t.pinned && !t.favorite)?.id ?? space.tabs[0]?.id;
+  if (!forTab) throw new Error(`${space.space} has no tab, so dia-bridge cannot find its tab store; open a tab there once`);
+  const made: any = await hostCall("bgtab", { window: space.window, forTab, space: space.space, url, index: space.tabs.length });
+  const loaded = await loadedPane(ctx, space.window, forTab, made.tab);
+  await hostCall("flushtabs", { window: space.window, forTab }).catch(() => {});
+  return { tabId: loaded.tabSessionID, diaTabId: made.tab as string };
+}
+
 async function openInSpace(ctx: Ctx, a: any) {
   const spaces = await spaceTabs();
   if (a.diaTabId) {
     let space: any, diaTab: any;
     for (const s of spaces) for (const t of s.tabs) if (t.id === a.diaTabId) { diaTab = t; space = s; }
     if (!diaTab) throw new Error(`no Dia tab with id ${a.diaTabId} (get ids from space_tabs)`);
+    if (!a.allowCoveredSwitch) {
+      const r = await wakeNative(ctx, space, diaTab);
+      diaTabIds.set(r.tabId, diaTab.id);
+      const done = await waitLoaded(ctx, r.tabId);
+      return { tabId: r.tabId, space: space.space, where: r.woke ? "your tab, loaded in place" : "your tab, already loaded", url: done.url };
+    }
     // A tab that Chromium has loaded is used in place. Dia gives no link from its tab id to
     // Chromium's, so this match is by URL, and only a unique match counts.
     const loaded = (await call(ctx, "tabs.query", {})).filter((t: any) => !state.agentWindows.has(t.windowId) && noHash(t.url) === noHash(diaTab.url));
     if (loaded.length === 1) return { tabId: loaded[0].id, space: space.space, where: "your tab, already loaded", matchedBy: "url" };
-    // The covered space switch (a still picture over the user's window) is off: it fakes the UI.
-    // A sleeping tab waits for a direct way to load it in Dia.
-    if (!a.allowCoveredSwitch) throw new Error("that tab is asleep, and dia-bridge cannot load a sleeping tab in another space yet");
     // Otherwise Dia loads it when its window shows it: show it under a still picture, then go back.
     // The new Chromium tab is the one that was not there before, so this match is exact.
     const before = await allTabIds(ctx);
@@ -471,7 +520,16 @@ async function openInSpace(ctx: Ctx, a: any) {
     state.work.set(tab.id, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
     return tab;
   };
-  if (!space.shown && !a.allowCoveredSwitch) throw new Error(`dia-bridge cannot add a tab to ${a.space} while the user is in another space yet; use background, or wait until the user is in ${a.space}`);
+  if (!space.shown && !a.allowCoveredSwitch) {
+    const r = await newTabNative(ctx, space, a.url);
+    diaTabIds.set(r.tabId, r.diaTabId);
+    const tab = await getTab(ctx, r.tabId);
+    await call(ctx, "tabs.update", r.tabId, { autoDiscardable: false });
+    const g = await agentGroupFor(ctx, r.tabId, tab.windowId);
+    state.work.set(r.tabId, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
+    const done = await waitLoaded(ctx, r.tabId);
+    return { tabId: r.tabId, diaTabId: r.diaTabId, space: a.space, where: "new tab in the agent's group", url: done.url };
+  }
   const tab = space.shown ? await make((await hostCall("shownwindow", { window: space.window })).chromeWindowId)
                           : await covered({ space: a.space }, space.windowNumber, make);
   const done = await waitLoaded(ctx, tab.id);

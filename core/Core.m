@@ -1908,10 +1908,44 @@ static NSDictionary *DPDiaTabForSession(uint64_t session, NSString **err) {
     return nil;
 }
 
+// The user's window for a request: "window" (a Dia window id, from spacetabs), or the first user window.
+static NSWindow *DPSpaceWindowFor(NSDictionary *req) {
+    if (req[@"window"]) return [req[@"window"] isKindOfClass:NSString.class] ? DPWindowWithID(req[@"window"]) : nil;  // a named window that is gone is no window
+    return DPLabMainWindow();
+}
+// The scripting window object for the same window.
+static id DPScriptWindowFor(NSDictionary *req) {
+    NSString *want = DPSpaceWindowFor(req).identifier;
+    for (id sw in [NSApp valueForKey:@"appleScriptWindows"]) if ([[sw valueForKey:@"windowId"] isEqual:want]) return sw;
+    return nil;
+}
+// The WindowBrowserContextControllers of a window, as a dictionary storage that DPLabStep indexes with "{i".
+static id DPCtlsOf(NSWindow *w) {
+    return w ? DPLabStep(DPLabStep(DPLabStep(w.windowController, @"viewModel"), @"delegate"), @"!windowBrowserContextControllers") : nil;
+}
+// The controller for a request: with "forTab", the one whose tab store knows that Dia tab id; else index "ctl".
+static id DPSpaceCtl(NSDictionary *req) {
+    id ctls = DPCtlsOf(DPSpaceWindowFor(req));
+    if (![req[@"forTab"] isKindOfClass:NSString.class]) return DPLabStep(ctls, [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+    typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+    const void *tabMeta = DPSwiftMetadata("9TabModels0A5ModelV");
+    if (!tabMeta || DPSwiftSize(tabMeta) > 1024) return nil;
+    for (int i = 0; i < 8; i++) {
+        id c = DPLabStep(ctls, [NSString stringWithFormat:@"{%d", i]);
+        Ivar qv = c ? class_getInstanceVariable(object_getClass(c), "tabQueryUtilities") : NULL;
+        if (!qv) continue;
+        uint8_t *q = (uint8_t *)(__bridge void *)c + ivar_getOffset(qv), model[1024] = { 0 };
+        DPSwiftStr t = DPSwiftString(req[@"forTab"]);
+        ((TabFn)DPLabWord(q + 144))(model, t.a, t.b, (void *)DPLabWord(q + 152));
+        if (!DPLabWord(model + 8)) continue;
+        ((void (*)(void *, const void *))DPVWT(tabMeta, 1))(model, tabMeta);  // destroy the TabModel copy
+        return c;
+    }
+    return nil;
+}
 // Test-lab: the window's WindowTabUtilities (928 bytes, malloc'ed: free it), through the DynamicDependency
 // accessor of the WindowBrowserContextController at index, with its DynamicDependencyProvider.
-static uint8_t *DPLabWindowTabUtils(NSNumber *index, NSString **err) {
-        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", index ?: @0]);
+static uint8_t *DPLabWindowTabUtils(id ctl, NSString **err) {
         Ivar pv = ctl ? class_getInstanceVariable(object_getClass(ctl), "dynamicDependencyProvider") : NULL;
         Ivar wv = ctl ? class_getInstanceVariable(object_getClass(ctl), "_windowTabUtilities") : NULL;
         if (!pv || !wv) { *err = @"no controller"; return NULL; }
@@ -2110,7 +2144,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Diagnostic: the view tree of the header of the group that holds `tab`. Classes and frames only.
     // {tab: Dia tab id, text (empty clears), status: italic}
     if ([cmd isEqualToString:@"rowline"]) {
-        if (!tab || !DPTabRowByID(tab, NULL)) return reply(nil, @"no row with that Dia tab id");
+        if (!tab || (!DPTabRowByID(tab, NULL) && !DPScriptTabByID(tab))) return reply(nil, @"no row with that Dia tab id");  // a row not shown now gets the line when it shows
         DPSetRowLine(tab, [req[@"text"] isKindOfClass:NSString.class] ? req[@"text"] : nil, [req[@"status"] boolValue]);
         return reply(@{ @"lines": @(DPRowLines.count) }, nil);
     }
@@ -2572,6 +2606,11 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // {tab: Dia tab id or title, content, set:{isAgentWorking, isWaitingForUser, waitingQuestion, isAgentUnread, doneStickerCount, cursor}, push}
     if ([cmd isEqualToString:@"agentstatus"]) {
         NSView *row = tab ? (DPTabRowByID(tab, NULL) ?: DPTabRow(tab)) : nil;
+        if (!row && [req[@"keep"] boolValue] && tab && DPScriptTabByID(tab)) {
+            // A tab of a space that is not shown has no row yet. The keeper writes the signals when its row shows.
+            DPKeepSignals(tab, req[@"set"] ?: @{}, req[@"content"], [req[@"endWithGroup"] boolValue]);
+            return reply(@{ @"kept": DPSignalWants[tab] ?: [NSNull null], @"row": @NO }, nil);
+        }
         if (!row) return reply(nil, @"no row");
         NSString *err = nil;
         NSDictionary *set = req[@"set"] ?: @{};
@@ -2606,7 +2645,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     // Test-lab: render the content pane of a shown tab, with the cursor where it is drawn now (mid-flight too).
     if ([cmd isEqualToString:@"panesnap"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"panesnap works only in the lab Dia");
+        if (!DPIsLab()) return reply(nil, @"panesnap works only in the lab Dia");
         NSView *host = tab ? DPShownWebHost(tab) : nil;
         if (!host) return reply(nil, @"that tab is not shown");
         NSView *pane = host; for (NSView *up = host; up; up = up.superview) if ([NSStringFromClass(up.class) hasSuffix:@"ContentPaneView"]) { pane = up; break; }
@@ -3048,7 +3087,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // {"tab": Dia tab id, "ctl": index in windowBrowserContextControllers}. Shows the content panes' ids and tabSessionIDs.
     if ([cmd isEqualToString:@"tabmodel"]) {
         if (!DPIsLab()) return reply(nil, @"tabmodel works only in the lab Dia");
-        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        id ctl = DPSpaceCtl(req);
         Ivar iv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
         if (!iv) return reply(nil, @"no controller");
         uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(iv);
@@ -3077,15 +3116,14 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // {"from": a tab id in that space to copy, "space": space name, "url"}. The copy gets a new tab id, a new
     // content pane id, the url, and no TabSessionID. Old references in the copy are leaked on purpose (lab only).
     if ([cmd isEqualToString:@"createtab"]) {
-        if (!DPIsLab()) return reply(nil, @"createtab works only in the lab Dia");
         if (!DPIsDia163()) return reply(nil, @"createtab needs Dia 1.63");
-        id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
+        id sw = DPScriptWindowFor(req), prof = nil;
         for (id q in [sw valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) prof = q;
         Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;  // SpaceID wraps a String
         uint8_t *pb = (uint8_t *)(__bridge void *)prof;
         NSString *spaceID = spv ? DPLabSwiftStr(DPLabWord(pb + ivar_getOffset(spv)), DPLabWord(pb + ivar_getOffset(spv) + 8)) : nil, *windowID = [sw valueForKey:@"windowId"];
         if (![spaceID isKindOfClass:NSString.class] || !windowID) return reply(nil, @"no such space");
-        id ctls = DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers");
+        id ctls = DPCtlsOf(DPSpaceWindowFor(req));
         typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
         uint8_t *model = calloc(1, 1024); id ctl = nil;
         for (int i = 0; i < 8 && !ctl; i++) {
@@ -3145,15 +3183,14 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab: a new tab through the window's WindowTabUtilities._createTab, with selection
     // .loadInBackground and a location in a space ("space" name, "ctl" controller index, "url", "index").
     if ([cmd isEqualToString:@"bgtab"]) {
-        if (!DPIsLab()) return reply(nil, @"bgtab works only in the lab Dia");
         if (!DPIsDia163()) return reply(nil, @"bgtab needs Dia 1.63");
-        id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
+        id sw = DPScriptWindowFor(req), prof = nil;
         for (id q in [sw valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) prof = q;
         Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;
         uint8_t *pb = (uint8_t *)(__bridge void *)prof;
         NSString *spaceID = spv ? DPLabSwiftStr(DPLabWord(pb + ivar_getOffset(spv)), DPLabWord(pb + ivar_getOffset(spv) + 8)) : nil, *windowID = [sw valueForKey:@"windowId"];
         if (!spaceID || !windowID) return reply(nil, @"no such space");
-        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(DPSpaceCtl(req), &uerr);
         if (!utils) return reply(nil, uerr);
 
         if (req[@"info"]) {  // the static address of closure fields of WindowTabUtilities, by offset, and their contexts
@@ -3197,7 +3234,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         nones(opt, optMeta, [NSSet setWithObjects:@"tabID", @"location", @"selectionOptions", nil]);
         DPSwiftStr ts = DPSwiftString(tabID); memcpy(opt, &ts, 16);
         *(void **)(opt + 16) = arr;
-        opt[24] = [req[@"select"] boolValue] ? 1 : 0;                         // .loadInBackground
+        opt[24] = ([req[@"select"] boolValue] && DPIsLab()) ? 1 : 0;          // .loadInBackground (.select only in the lab: it shows the tab)
         DPSwiftStr s1 = DPSwiftString(spaceID), s2 = DPSwiftString(windowID);
         memcpy(opt + 32, &s1, 16); memcpy(opt + 48, &s2, 16); opt[64] = 0;    // .container(.window(space, window))
         *(int64_t *)(opt + 72) = [req[@"index"] longValue]; opt[80] = 0;      // .fromStart(index)
@@ -3209,11 +3246,10 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab: a WindowTabUtilities closure of type (Identifier<TabModel>) -> (), by offset: 256 _dismissTab,
     // 336 _selectTab, 672 _revealTabInCompactGroup. {"ctl", "at": offset, "tab"}
     if ([cmd isEqualToString:@"wtutab"]) {
-        if (!DPIsLab()) return reply(nil, @"wtutab works only in the lab Dia");
         if (!DPIsDia163()) return reply(nil, @"wtutab needs Dia 1.63");
         int at = [req[@"at"] intValue];
-        if (at != 256 && at != 336 && at != 672) return reply(nil, @"offset not allowed");
-        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+        if (at != 256 && !(DPIsLab() && (at == 336 || at == 672))) return reply(nil, @"offset not allowed");  // _selectTab switches the space: lab only
+        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(DPSpaceCtl(req), &uerr);
         if (!utils) return reply(nil, uerr);
         DPSwiftStr t = DPSwiftString(req[@"tab"]);
         typedef void (*Fn)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
@@ -3229,7 +3265,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         NSArray *tabs = req[@"tabs"];
         const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCySSG");
         if (!tabs.count || tabs.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 tabs");
-        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(DPSpaceCtl(req), &uerr);
         if (!utils) return reply(nil, uerr);
         void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
         uint8_t *arr = alloc(arrMeta, 32 + 16 * tabs.count, 7);
@@ -3243,12 +3279,11 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab: WindowTabUtilities._closeContentPanes(panes, behavior, false, false, reason, source, nil).
     // {"ctl", "panes": [ids], "behavior": 0 preserve .. 4, "source": 4 programmatic}
     if ([cmd isEqualToString:@"closepanes"]) {
-        if (!DPIsLab()) return reply(nil, @"closepanes works only in the lab Dia");
         if (!DPIsDia163()) return reply(nil, @"closepanes needs Dia 1.63");
         NSArray *panes = req[@"panes"];
         const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy17ContentPaneModels13ContentPaneIDVG");
         if (!panes.count || panes.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 panes");
-        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+        NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(DPSpaceCtl(req), &uerr);
         if (!utils) return reply(nil, uerr);
         void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
         uint8_t *arr = alloc(arrMeta, 32 + 16 * panes.count, 7);
@@ -3263,9 +3298,8 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     // Test-lab: TabStoreUtilities._processPendingMutationsSynchronously on controller "ctl": writes pending tab changes now.
     if ([cmd isEqualToString:@"flushtabs"]) {
-        if (!DPIsLab()) return reply(nil, @"flushtabs works only in the lab Dia");
         if (!DPIsDia163()) return reply(nil, @"flushtabs needs Dia 1.63");
-        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        id ctl = DPSpaceCtl(req);
         Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
         if (!sv) return reply(nil, @"no controller");
         uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
@@ -3277,7 +3311,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     if ([cmd isEqualToString:@"storewindows"]) {
         if (!DPIsLab()) return reply(nil, @"storewindows works only in the lab Dia");
         if (!DPIsDia163()) return reply(nil, @"storewindows needs Dia 1.63");
-        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        id ctl = DPSpaceCtl(req);
         Ivar qv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
         Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
         if (!qv || !sv) return reply(nil, @"no controller");
@@ -3314,13 +3348,13 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         NSArray *tabs = req[@"tabs"];
         const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy9TabModels7TabItemO2IDOG");
         if (!tabs.count || tabs.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 tabs");
-        id sw = [[NSApp valueForKey:@"appleScriptWindows"] firstObject], prof = nil;
+        id sw = DPScriptWindowFor(req), prof = nil;
         for (id qq in [sw valueForKey:@"appleScriptProfiles"]) if ([[qq valueForKey:@"name"] isEqual:req[@"space"]]) prof = qq;
         Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;
         uint8_t *pb = (uint8_t *)(__bridge void *)prof;
         NSString *spaceID = spv ? DPLabSwiftStr(DPLabWord(pb + ivar_getOffset(spv)), DPLabWord(pb + ivar_getOffset(spv) + 8)) : nil, *windowID = [sw valueForKey:@"windowId"];
         if (!spaceID || !windowID) return reply(nil, @"no such space");
-        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        id ctl = DPSpaceCtl(req);
         Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
         if (!sv) return reply(nil, @"no controller");
         uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
@@ -3347,9 +3381,8 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(r, r ? nil : err);
     }
     if ([cmd isEqualToString:@"tabpanes"]) {
-        if (!DPIsLab()) return reply(nil, @"tabpanes works only in the lab Dia");
         if (!DPIsDia163()) return reply(nil, @"tabpanes needs Dia 1.63");
-        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        id ctl = DPSpaceCtl(req);
         Ivar qv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
         if (!qv || !req[@"tab"]) return reply(nil, @"no controller or tab");
         uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(qv);
@@ -3376,9 +3409,8 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // Test-lab: TabStoreUtilities._moveContent(pane, tab, position) on controller "ctl". Moves a content pane
     // into a tab. {"pane", "tab", "index", "end": true for .fromEnd}
     if ([cmd isEqualToString:@"movecontent"]) {
-        if (!DPIsLab()) return reply(nil, @"movecontent works only in the lab Dia");
         if (!DPIsDia163()) return reply(nil, @"movecontent needs Dia 1.63");
-        id ctl = DPLabStep(DPLabStep(DPLabStep(DPLabStep(DPLabRoot(@"windowcontroller", nil), @"viewModel"), @"delegate"), @"!windowBrowserContextControllers"), [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
+        id ctl = DPSpaceCtl(req);
         Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
         if (!sv || !req[@"pane"] || !req[@"tab"]) return reply(nil, @"no controller, pane or tab");
         uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
@@ -3394,7 +3426,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
             DPSwiftStr ct = DPSwiftString(req[@"closeTab"]);
             ((TabFn)DPLabWord(q + 144))(model, ct.a, ct.b, (void *)DPLabWord(q + 152));
             out[@"closeTabStillInStore"] = @(DPLabWord(model + 8) != 0);
-            NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(req[@"ctl"], &uerr);
+            NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(DPSpaceCtl(req), &uerr);
             const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCySSG");
             if (!utils || !arrMeta) return reply(nil, uerr ?: @"no array type");
             void *(*alloc)(const void *, size_t, size_t) = dlsym(RTLD_DEFAULT, "swift_allocObject");
