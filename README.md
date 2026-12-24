@@ -193,7 +193,7 @@ How `open_in_space` works:
    The core picks the window by `window` (from `spacetabs`) and the profile's controller by `forTab` (a tab that the controller holds). A space with no tab fails, because the bridge cannot find its controller.
 4. With `background`, the page opens in the hidden agent window instead. That window is a real Dia window, kept at alpha 0, behind all windows, and deaf to the mouse. Pinned tabs and favorites show in it too, so an agent can load one there, and your click takes over the live page.
 
-The earlier "covered switch" showed the other space under a still picture of your window. It is off, because it is a screen trick and not a real load. The code stays behind `allowCoveredSwitch` for tests only.
+The earlier "covered switch" showed the other space under a still picture of your window. It was a screen trick and not a real load, so the code is removed.
 
 ### What makes Dia load a page (lab results)
 
