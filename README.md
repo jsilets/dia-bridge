@@ -225,7 +225,9 @@ The lab extension must point at port 8766 in both `sw-<version>.js` and `manifes
 
 ### A new extension version needs a new worker file name
 
-Dia keeps running the service worker script it registered for a URL. A new extension version with the same script URL does not replace it, and Dia relaunches do not help. Measured in the lab, with a fresh profile: 1.1.0 ran, then the 1.2.0 files went in as `sw.js`, and two relaunches still ran the 1.1.0 code. Dia stored no new script, and `service_worker_registration_info.version` in `Secure Preferences` stayed at 1.1.0. The same 1.2.0 code under a new file name ran at the first relaunch. That pref does not pick the script: it stayed at 1.1.0 while the new code ran.
+Dia keeps running the service worker script it registered for a URL. A new extension version with the same script URL does not replace it, and Dia relaunches do not help. Measured in the lab, with a fresh profile: 1.1.0 ran, then the 1.2.0 files went in as `sw.js`, and two relaunches still ran the 1.1.0 code. Dia stored no new script, and `service_worker_registration_info.version` in `Secure Preferences` stayed at 1.1.0. The same 1.2.0 code under a new file name ran at the first relaunch.
+
+The pref decides only whether Dia registers at all. Dia registers when the pref differs from the manifest version. Dia writes the pref only at a first registration, so it stayed at 1.1.0 while the 1.2.0 code ran. A profile whose pref already equals the manifest version registers nothing. Measured in the lab: such a profile ran no worker at all, and a version change made it register at the next launch.
 
 So the worker is `extension/sw-<version>.js`, and the manifest names it. A test checks that the file name, the manifest version and `VERSION` agree. Bump all three together. Do not delete the profile's `Service Worker` folder to fix a stale worker.
 
