@@ -1652,6 +1652,9 @@ static Class DPPageCursorClass(void) {
 }
 static const void *DPCursorViewKey = &DPCursorViewKey;
 static const CGFloat DPHandSize = 79.5, DPHotX = 26, DPHotY = 9;  // the fingertip, from the image's top left
+// The Typing frames show a fist with its knuckles down at about (42, 24), not the pointing fingertip.
+// While those frames show, the anchor moves there, so the knuckles sit on the field (measured from the artwork).
+static const CGFloat DPTypeHotX = 42, DPTypeHotY = 24;
 static NSMutableDictionary<NSString *, NSDictionary *> *DPPageCursors;  // Dia tab id -> {x, y, action, at}
 static NSTimer *DPPageCursorTimer;
 static double DPPageCursorIdle = 8;  // seconds without a call, then the cursor goes away
@@ -1678,9 +1681,11 @@ static id DPHandContents(NSImage *img) {
 static void DPHandSprite(CALayer *hand, NSString *name, int frames, double seconds) {
     NSImage *img = DPHandImage(name);
     if (!img) return;
+    BOOL typing = [name isEqualToString:@"Typing"];
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     hand.contents = DPHandContents(img);
     hand.contentsRect = CGRectMake(0, 0, 1.0 / frames, 1);
+    if (typing) hand.anchorPoint = CGPointMake(DPTypeHotX / DPHandSize, DPTypeHotY / DPHandSize);
     [CATransaction commit];
     CAKeyframeAnimation *a = [CAKeyframeAnimation animationWithKeyPath:@"contentsRect"];
     NSMutableArray *v = [NSMutableArray array];
@@ -1694,6 +1699,7 @@ static void DPHandSprite(CALayer *hand, NSString *name, int frames, double secon
     DPAfter(seconds, ^{
         [CATransaction begin]; [CATransaction setDisableActions:YES];
         hand.contents = DPHandContents(DPHandImage(@"Pointing")); hand.contentsRect = CGRectMake(0, 0, 1, 1);
+        hand.anchorPoint = CGPointMake(DPHotX / DPHandSize, DPHotY / DPHandSize);
         [CATransaction commit];
     });
 }
