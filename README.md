@@ -102,13 +102,27 @@ bun test
 How `open_in_space` works:
 
 1. `space_tabs` reads the scripting model. It gives each tab's Dia id, space and url. Titles come only when asked.
-2. With `diaTabId`, the agent gets your own tab. A loaded tab is used in place, by a unique url match. A sleeping tab loads in place: Dia loads a tab only when a window shows it, so the core shows it under a still picture of your window, then shows your space and tab again. The new Chromium tab is the one that was not there before, so that match is exact.
-3. With `space` and `url`, the agent makes a new tab in that space, in its "· working" group. A new tab joins the space its window shows, so the core shows that space for a moment, under the picture.
-4. With `background`, the page opens in the hidden agent window instead. That window is a real Dia window, kept at alpha 0, behind all windows, and deaf to the mouse.
+2. With `diaTabId`, the agent gets your own tab. A loaded tab is used in place, by a unique url match. A sleeping tab in a space that your window does not show fails with "that tab is asleep". Dia loads a tab only when a window shows it.
+3. With `space` and `url`, the agent makes a new tab in its "· working" group. This works only in the space that your window shows. For another space it fails.
+4. With `background`, the page opens in the hidden agent window instead. That window is a real Dia window, kept at alpha 0, behind all windows, and deaf to the mouse. Pinned tabs and favorites show in it too, so an agent can load one there, and your click takes over the live page.
 
-The picture: the daemon takes it with `screencapture -l`. When macOS cannot capture your window, the window is not on screen. The core then works without a picture, but it refuses when the window is on screen. Hooks stop Dia from raising a window or activating itself during the change. The core puts the view back by itself after 5 s.
+The earlier "covered switch" showed the other space under a still picture of your window. It is off, because it is a screen trick and not a real load. The code stays behind `allowCoveredSwitch` for tests only.
 
-Measured on 2026-12-23, with the display asleep: a sleeping Personal tab loaded in place while the window showed GridLink, and the agent read it (9904 characters, 250 refs). A new tab opened in Personal, in the agent's group. The window stayed on GridLink and the same tab. The look of the picture on a live screen is not measured yet.
+### What makes Dia load a page (lab results)
+
+The risky tests run in a second Dia copy, the lab, never in your Dia. See "The lab" below.
+
+- Dia loads a sleeping tab with `-[ArcBrowser createWebContents:]`, from a Swift task. The call carries no tab id. Swift attaches the page to the tab later.
+- A new Chromium tab, from the extension or from `createWebContents:` plus Dia's own `browser:didCreateNewWebContents:isActive:`, reaches the same hook in both cases. Dia adds it to the shown space. For a space that the window does not show, Dia drops it: the page stays alive, but no tab row holds it. Measured in the lab, 2026-12-23.
+- That hook only puts an event on an internal Swift event stream. The code that picks the space reads that stream.
+- The scripting `focus` calls `AppleScriptController` with a window id and a tab id. A tab id from another window does nothing.
+- Dia's own agent tools (`browser_use`, `read_tabs`) work only in "this session's window and browser context", per their schema.
+
+So a sleeping tab, or a new tab, in a space that your window does not show needs a call into Dia's Swift code (`ADKClient.ensureWebContentsCreated`, `BrowserUtilities.restoreWebContent`). That work is open.
+
+### The lab
+
+`~/DiaLab/Dia.app` is a clone of the patched Dia with the bundle id `company.thebrowser.dia.lab`, signed ad hoc. It runs with its own home (`CFFIXED_USER_HOME`), its own profile folder, `--use-mock-keychain`, the tweak switches in `com.diapatches.lab`, and its own daemon on port 8766. The core commands `labquiet` and `labdo` work only when the bundle id ends in `.lab`. `labquiet` keeps every lab window at alpha 0 and stops the lab Dia from activating.
 
 Pinned tabs and favorites belong to the space and show in every window. Everyday tabs belong to one window. Dia's tab menu item "Pin" makes a favorite.
 

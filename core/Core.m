@@ -101,8 +101,10 @@ static BOOL DPIsAgentWindow(NSWindow *w) { return w && w == DPAgentWindow(); }
 static NSHashTable<NSWindow *> *DPKnownWindows;
 // While an agent action runs, Dia may not bring any window forward or activate itself.
 static BOOL DPAgentAction;
+// Test-lab only: every window of the lab Dia stays hidden, and the lab Dia never activates.
+static BOOL DPLabQuiet;
 static BOOL DPShouldHide(NSWindow *w) {
-    return DPIsAgentWindow(w) || (DPHidingNewWindow && DPIsKind(w, DPDiaWindow) && ![DPKnownWindows containsObject:w]);
+    return DPIsAgentWindow(w) || (DPLabQuiet && DPIsKind(w, DPDiaWindow)) || (DPHidingNewWindow && DPIsKind(w, DPDiaWindow) && ![DPKnownWindows containsObject:w]);
 }
 static BOOL DPShouldBlock(NSWindow *w) { return (DPAgentAction || DPHidingNewWindow) && !DPShouldHide(w); }
 
@@ -133,11 +135,11 @@ static void DPW_makeKeyWindow(NSWindow *self, SEL _cmd) {
     ((void (*)(id, SEL))DPOrigMakeKeyWindow)(self, _cmd);
 }
 static void DPA_activate(NSApplication *self, SEL _cmd) {
-    if (DPHidingNewWindow || DPAgentAction) return;
+    if (DPHidingNewWindow || DPAgentAction || DPLabQuiet) return;
     ((void (*)(id, SEL))DPOrigActivate)(self, _cmd);
 }
 static void DPA_activateIgnoring(NSApplication *self, SEL _cmd, BOOL flag) {
-    if (DPHidingNewWindow || DPAgentAction) return;
+    if (DPHidingNewWindow || DPAgentAction || DPLabQuiet) return;
     ((void (*)(id, SEL, BOOL))DPOrigActivateIgnoring)(self, _cmd, flag);
 }
 
@@ -257,6 +259,7 @@ static BOOL DPFindScriptTab(NSString *tabID, id *outWindow, id *outProfile, id *
 
 static void DPRestoreFocus(NSWindow *window, NSResponder *responder);
 
+
 #pragma mark - Trace: which ArcBrowser calls make a tab's page
 
 static NSMutableArray *DPTraceLog;
@@ -278,8 +281,23 @@ static void DPTraceNote(int i, id self, id arg, id result) {
 #define DPTRACE(i) static id DPTrace##i(id self, SEL _cmd, id arg) { id r = ((id (*)(id, SEL, id))DPTraceOrig[i])(self, _cmd, arg); DPTraceNote(i, self, arg, r); return r; }
 DPTRACE(0) DPTRACE(1) DPTRACE(3) DPTRACE(4)
 static BOOL DPTrace2(id self, SEL _cmd, id arg) { BOOL r = ((BOOL (*)(id, SEL, id))DPTraceOrig[2])(self, _cmd, arg); DPTraceNote(2, self, arg, @(r)); return r; }
+static IMP DPTraceOrigCreate, DPTraceOrigRestore;
+static id DPTraceSID(id o) { return [o respondsToSelector:@selector(sessionId)] ? ([[o valueForKey:@"sessionId"] valueForKey:@"identifier"] ?: NSNull.null) : NSNull.null; }
+static void DPTraceDidCreate(id self, SEL _cmd, id b, id wc, BOOL active) {
+    if (DPTraceLog) [DPTraceLog addObject:@{ @"sel": @"delegate didCreateNewWebContents", @"browser": DPTraceSID(b), @"arg": [NSString stringWithFormat:@"%@ active=%d", DPTraceSID(wc), active], @"argClass": @"", @"result": @"", @"stack": @[] }];
+    ((void (*)(id, SEL, id, id, BOOL))DPTraceOrigCreate)(self, _cmd, b, wc, active);
+}
+static void DPTraceDidRestore(id self, SEL _cmd, id b, id wc, id sid) {
+    if (DPTraceLog) [DPTraceLog addObject:@{ @"sel": @"delegate didRestoreWebContents", @"browser": DPTraceSID(b), @"arg": [NSString stringWithFormat:@"%@ sid=%@", DPTraceSID(wc), sid], @"argClass": @"", @"result": @"", @"stack": @[] }];
+    ((void (*)(id, SEL, id, id, id))DPTraceOrigRestore)(self, _cmd, b, wc, sid);
+}
 static void DPTraceInstall(void) {
     static BOOL done; if (done) return; done = YES;
+    Class dc = objc_getClass("ADK.ChromiumBrowser");
+    Method m1 = class_getInstanceMethod(dc, sel_registerName("browser:didCreateNewWebContents:isActive:"));
+    if (m1) DPTraceOrigCreate = method_setImplementation(m1, (IMP)DPTraceDidCreate);
+    Method m2 = class_getInstanceMethod(dc, sel_registerName("browser:didRestoreWebContents:withSessionId:"));
+    if (m2) DPTraceOrigRestore = method_setImplementation(m2, (IMP)DPTraceDidRestore);
     IMP imps[] = { (IMP)DPTrace0, (IMP)DPTrace1, (IMP)DPTrace2, (IMP)DPTrace3, (IMP)DPTrace4 };
     Class c = objc_getClass("ArcBrowser");
     for (int i = 0; i < 5; i++) { Method m = class_getInstanceMethod(c, sel_registerName(DPTraceSels[i])); if (m) DPTraceOrig[i] = method_setImplementation(m, imps[i]); }
@@ -1204,6 +1222,163 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         DPAfter(1.0, ^{ DPAgentAction = NO;
             reply(@{ @"result": r ? [NSString stringWithFormat:@"%@ session=%@ url=%@", NSStringFromClass([r class]), [[r valueForKey:@"sessionId"] valueForKey:@"identifier"], [r respondsToSelector:@selector(url)] ? [r valueForKey:@"url"] : @""] : @"nil", @"exception": exc ?: @"" }, nil); });
         return;
+    }
+    // Diagnostic: every window with its class and title, and the AX elements of one window.
+    if ([cmd isEqualToString:@"axdump"]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSWindow *w in NSApp.windows) [out addObject:[NSString stringWithFormat:@"win %ld %@ '%@' visible=%d", (long)w.windowNumber, NSStringFromClass(w.class), w.title, w.isVisible]];
+        NSWindow *target = nil;
+        for (NSWindow *w in NSApp.windows) if (w.windowNumber == [req[@"window"] integerValue]) target = w;
+        __block void (^walk)(id, int);
+        __weak __block void (^weakWalk)(id, int);
+        weakWalk = walk = ^(id el, int depth) {
+            if (depth > 25 || out.count > 400) return;
+            NSString *role = [el respondsToSelector:@selector(accessibilityRole)] ? [el accessibilityRole] : @"";
+            NSString *label = [el respondsToSelector:@selector(accessibilityLabel)] ? [el accessibilityLabel] : @"";
+            id value = [el respondsToSelector:@selector(accessibilityValue)] ? [el accessibilityValue] : nil;
+            NSString *title = [el respondsToSelector:@selector(accessibilityTitle)] ? [el accessibilityTitle] : @"";
+            if (role.length && ![role isEqualToString:@"AXGroup"]) [out addObject:[NSString stringWithFormat:@"%*s%@ title=%@ label=%@ value=%@", depth, "", role, title ?: @"", label ?: @"", [value description] ?: @""]];
+            for (id c in ([el respondsToSelector:@selector(accessibilityChildren)] ? [el accessibilityChildren] : @[])) weakWalk(c, depth + 1);
+        };
+        if (target) walk(target, 0);
+        return reply(out, nil);
+    }
+    // Test-lab helper: press a button or set a text field in one window, by AX role and title or label.
+    if ([cmd isEqualToString:@"axact"]) {
+        NSWindow *target = nil;
+        for (NSWindow *w in NSApp.windows) if (w.windowNumber == [req[@"window"] integerValue]) target = w;
+        __block id hit = nil;
+        __block void (^walk)(id, int);
+        __weak __block void (^weakWalk)(id, int);
+        weakWalk = walk = ^(id el, int depth) {
+            if (hit || depth > 25) return;
+            NSString *role = [el respondsToSelector:@selector(accessibilityRole)] ? [el accessibilityRole] : @"";
+            NSString *t = [el respondsToSelector:@selector(accessibilityTitle)] ? [el accessibilityTitle] : @"";
+            NSString *l = [el respondsToSelector:@selector(accessibilityLabel)] ? [el accessibilityLabel] : @"";
+            if ([role isEqualToString:req[@"role"]] && (!req[@"name"] || [t isEqualToString:req[@"name"]] || [l isEqualToString:req[@"name"]])) { hit = el; return; }
+            for (id c in ([el respondsToSelector:@selector(accessibilityChildren)] ? [el accessibilityChildren] : @[])) weakWalk(c, depth + 1);
+        };
+        if (target) walk(target, 0);
+        if (!hit) return reply(nil, @"no such element");
+        BOOL ok = NO;
+        if ([req[@"action"] isEqualToString:@"press"]) { ok = [hit accessibilityPerformPress]; if (!ok && [hit respondsToSelector:@selector(accessibilityPerformAction:)]) { [hit accessibilityPerformAction:NSAccessibilityPressAction]; ok = YES; } }
+        else { [hit setAccessibilityValue:req[@"value"]]; ok = YES; }
+        return reply(@{ @"ok": @(ok) }, nil);
+    }
+    // Test-lab helper: type into the first text field of a window through its field editor, or
+    // click an NSButton by title. Only for the lab Dia, never the user's Dia.
+    if ([cmd isEqualToString:@"labform"]) {
+        NSWindow *target = nil;
+        for (NSWindow *w in NSApp.windows) if (w.windowNumber == [req[@"window"] integerValue]) target = w;
+        NSMutableArray *fields = [NSMutableArray array], *buttons = [NSMutableArray array];
+        __block void (^walk)(NSView *);
+        __weak __block void (^weakWalk)(NSView *);
+        weakWalk = walk = ^(NSView *v) {
+            if ([v isKindOfClass:NSTextField.class] && ((NSTextField *)v).isEditable) [fields addObject:v];
+            if ([v isKindOfClass:NSButton.class]) [buttons addObject:v];
+            for (NSView *sub in v.subviews) weakWalk(sub);
+        };
+        walk(target.contentView.superview ?: target.contentView);
+        if (req[@"type"]) {
+            NSTextField *f = fields.firstObject;
+            if (!f) return reply(nil, @"no editable text field");
+            [target makeFirstResponder:f];
+            NSText *editor = [target fieldEditor:YES forObject:f];
+            [editor insertText:req[@"type"]];
+            return reply(@{ @"typed": f.stringValue ?: @"" }, nil);
+        }
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSButton *b in buttons) { [names addObject:b.title ?: @""]; if (req[@"click"] && [b.title isEqualToString:req[@"click"]]) { [b performClick:nil]; return reply(@{ @"clicked": b.title }, nil); } }
+        return reply(@{ @"fields": @(fields.count), @"buttons": names }, nil);
+    }
+    // Test-lab helper: hide every lab window and stop the lab Dia from activating. Refused in the user's Dia.
+    if ([cmd isEqualToString:@"labquiet"]) {
+        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"labquiet works only in the lab Dia");
+        DPLabQuiet = YES;
+        NSMutableArray *hid = [NSMutableArray array];
+        for (NSWindow *w in NSApp.windows) if (DPIsKind(w, DPDiaWindow)) { DPHide(w); [hid addObject:@(w.windowNumber)]; }
+        return reply(@{ @"hidden": hid }, nil);
+    }
+    // Diagnostic: the Swift fields and ivars of the scripting tab, space and window objects for a tab id.
+    if ([cmd isEqualToString:@"scriptfields"]) {
+        id sw = nil, p = nil, t = nil;
+        for (id x in [NSApp valueForKey:@"appleScriptWindows"]) for (id q in [x valueForKey:@"appleScriptProfiles"]) for (id y in [q valueForKey:@"appleScriptTabs"]) if ([[y valueForKey:@"tabId"] isEqual:req[@"tab"]]) { sw = x; p = q; t = y; }
+        if (!t) return reply(nil, @"no such tab");
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        NSDictionary *objs = @{ @"tab": t, @"space": p, @"window": sw };
+        for (NSString *k in objs) {
+            id o = objs[k];
+            NSString *fields = @"";
+            if ([o respondsToSelector:sel_registerName("_safeSwiftDebugPrintAllFields")]) fields = [((id (*)(id, SEL))objc_msgSend)(o, sel_registerName("_safeSwiftDebugPrintAllFields")) description] ?: @"";
+            NSMutableArray *ivars = [NSMutableArray array];
+            for (Class c = [o class]; c && c != NSObject.class; c = class_getSuperclass(c)) {
+                unsigned n = 0; Ivar *iv = class_copyIvarList(c, &n);
+                for (unsigned i = 0; i < n; i++) [ivars addObject:[NSString stringWithFormat:@"%s %s +%td", ivar_getName(iv[i]), ivar_getTypeEncoding(iv[i]) ?: "", ivar_getOffset(iv[i])]];
+                free(iv);
+            }
+            out[k] = @{ @"class": NSStringFromClass([o class]), @"size": @(class_getInstanceSize([o class])), @"fields": fields, @"ivars": ivars };
+        }
+        return reply(out, nil);
+    }
+    // Experiment: show a tab of one window in another window. It copies the target window's
+    // WindowID into the scripting tab object, calls focus:, and puts the old value back.
+    if ([cmd isEqualToString:@"focusin"]) {
+        id t = nil, target = nil;
+        for (id x in [NSApp valueForKey:@"appleScriptWindows"]) {
+            if ([[x valueForKey:@"windowId"] isEqual:req[@"window"]]) target = x;
+            for (id q in [x valueForKey:@"appleScriptProfiles"]) for (id y in [q valueForKey:@"appleScriptTabs"]) if ([[y valueForKey:@"tabId"] isEqual:req[@"tab"]]) t = y;
+        }
+        if (!t || !target) return reply(nil, @"no such tab or window");
+        Ivar tw = class_getInstanceVariable([t class], "windowID"), ww = class_getInstanceVariable([target class], "windowID");
+        if (!tw || !ww) return reply(nil, @"no windowID ivar");
+        uint8_t *tp = (uint8_t *)(__bridge void *)t + ivar_getOffset(tw), *wp = (uint8_t *)(__bridge void *)target + ivar_getOffset(ww);
+        uint8_t saved[16]; memcpy(saved, tp, 16); memcpy(tp, wp, 16);
+        DPAgentAction = YES;
+        DPFocusScript(t);
+        memcpy(tp, saved, 16);
+        DPAfter(1.0, ^{ DPAgentAction = NO; reply(@{ @"done": @YES }, nil); });
+        return;
+    }
+    // Diagnostic: the delegate of a scripting tab, with the addresses of its protocol witnesses.
+    if ([cmd isEqualToString:@"tabdelegate"]) {
+        id t = nil;
+        for (id x in [NSApp valueForKey:@"appleScriptWindows"]) for (id q in [x valueForKey:@"appleScriptProfiles"]) for (id y in [q valueForKey:@"appleScriptTabs"]) if ([[y valueForKey:@"tabId"] isEqual:req[@"tab"]]) t = y;
+        if (!t) return reply(nil, @"no such tab");
+        Ivar dv = class_getInstanceVariable([t class], "delegate");
+        uint8_t *base = (uint8_t *)(__bridge void *)t + ivar_getOffset(dv);
+        void *(*loadStrong)(void *) = dlsym(RTLD_DEFAULT, "swift_unknownObjectWeakLoadStrong");
+        void (*release)(void *) = dlsym(RTLD_DEFAULT, "swift_unknownObjectRelease");
+        void *obj = loadStrong(base);
+        void **wt = *(void ***)(base + 8);
+        NSMutableArray *ws = [NSMutableArray array];
+        Dl_info info;
+        for (int i = 0; i < 8 && wt; i++) { if (dladdr(wt[i], &info) && strstr(info.dli_fname, "/Dia")) [ws addObject:[NSString stringWithFormat:@"%d 0x%lx", i, (uintptr_t)wt[i] - (uintptr_t)info.dli_fbase]]; else [ws addObject:[NSString stringWithFormat:@"%d %p", i, wt ? wt[i] : NULL]]; }
+        NSString *cls = obj ? NSStringFromClass(object_getClass((__bridge id)obj)) : @"nil";
+        if (obj) release(obj);
+        return reply(@{ @"class": cls, @"witnesses": ws }, nil);
+    }
+    // Test-lab helper: set a tab's URL, show a tab or a space, or open a new tab, through Dia's
+    // scripting model and menus. Refused in the user's Dia.
+    if ([cmd isEqualToString:@"labdo"]) {
+        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"labdo works only in the lab Dia");
+        NSString *op = req[@"op"];
+        id sw = nil, p = nil, t = nil;
+        for (id x in [NSApp valueForKey:@"appleScriptWindows"]) for (id q in [x valueForKey:@"appleScriptProfiles"]) for (id y in [q valueForKey:@"appleScriptTabs"]) if ([[y valueForKey:@"tabId"] isEqual:req[@"tab"]]) { sw = x; p = q; t = y; }
+        if (req[@"tab"] && !t) return reply(nil, @"no such tab");
+        if ([op isEqualToString:@"seturl"]) { @try { [t setValue:req[@"url"] forKey:@"URL"]; } @catch (NSException *e) { return reply(nil, e.reason); } return reply(@{ @"done": @YES }, nil); }
+        if ([op isEqualToString:@"focus"]) { DPFocusScript(t); return reply(@{ @"done": @YES }, nil); }
+        if ([op isEqualToString:@"space"]) {
+            for (id x in [NSApp valueForKey:@"appleScriptWindows"]) for (id q in [x valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) { DPFocusScript(q); return reply(@{ @"done": @YES }, nil); }
+            return reply(nil, @"no such space");
+        }
+        if ([op isEqualToString:@"menu"]) {
+            NSMenuItem *item = DPMainMenuItem(req[@"menu"], req[@"item"]);
+            if (!item.enabled) return reply(nil, @"no such menu item, or it is off");
+            [NSApp sendAction:item.action to:item.target from:item];
+            return reply(@{ @"done": @YES }, nil);
+        }
+        if ([op isEqualToString:@"quit"]) { reply(@{ @"quitting": @YES }, nil); DPAfter(0.3, ^{ [NSApp terminate:nil]; }); return; }
+        return reply(nil, @"unknown op");
     }
     if ([cmd isEqualToString:@"trace_start"]) { DPTraceInstall(); DPTraceLog = [NSMutableArray array]; return reply(@{ @"tracing": @YES }, nil); }
     if ([cmd isEqualToString:@"trace_read"]) { NSArray *log = DPTraceLog ?: @[]; if ([req[@"stop"] boolValue]) DPTraceLog = nil; return reply(log, nil); }
