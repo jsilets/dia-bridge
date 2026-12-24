@@ -1,0 +1,3 @@
+#!/bin/sh
+# h '{"cmd":"..."}' : sends one request to the lab2 AgentHost socket.
+printf '%s\n' "$1" | nc -U -w ${T:-20} "$HOME/DiaLab2/home/Library/Application Support/dia-bridge/host.sock"

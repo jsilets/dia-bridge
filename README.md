@@ -130,6 +130,39 @@ The agent window and a relaunch: Dia restores the agent window at relaunch as a 
 
 An unencodable reply (an `NSUUID`, an `ArcSessionID`) once crashed Dia, because `NSJSONSerialization` throws and Dia aborts on an uncaught exception. The core now converts every reply to plain JSON. The host checks the reply too, from host 0.5.
 
+### The second lab (lab2) and the hidden-space results, 2026-12-24
+
+`~/DiaLab2/Dia.app` is a second lab, separate from `~/DiaLab`. Its bundle id is `company.thebrowser.dia.lab2`, its home is `~/DiaLab2/home`, and its daemon listens on port 8767. The scripts are in `tools/lab2/`.
+
+How lab2 starts with nothing on screen:
+
+- `tools/labguard.m` is a small dylib that `DYLD_INSERT_LIBRARIES` loads first. It keeps every window at alpha 0, blocks activation, and forces the accessory policy. It acts only for a bundle id that starts with `company.thebrowser.dia.lab`.
+- `tools/lab2/launch.sh` starts the app with `open -g`. A plain exec from a shell made the test app the front app, even with the guard.
+- `tools/labwatch.swift` prints the front app and every visible lab2 window. Each lab2 launch and test printed `seen=0`, and the front app never became lab2.
+- DiaTweaks runs only for the bundle id `company.thebrowser.dia` unless `DIAPATCH_FORCE_INIT=1` is set.
+- DiaTweaks keeps its crash state (`safe-mode.plist`) next to `DiaPatches.dylib`. That folder is shared with the real Dia. So lab2 loads its own copy, `~/DiaLab2/DiaPatches/DiaPatches.dylib`, through `install_name_tool -change`.
+- After a crash, the next launch waits on a hidden Sentry alert. Set `crashedLastLaunch` to false in `home/Library/Caches/SentryCrash/Dia/Data/CrashState.json` before you relaunch.
+- With `--use-mock-keychain`, Dia cannot read its encrypted tab store after a relaunch, so every tab is lost. `tools/lab2/setup-tabs` makes the test tabs again: 4 tabs in the shown space, then the scripting `move` puts 3 in the other space, where they sleep.
+- The core accepts the `.lab2` bundle id (`DPIsLab()`).
+
+Native entry points found (Dia 1.63, unslid addresses):
+
+- The live `ADKClient` struct (2192 bytes of closures) sits in the shared `Dependencies.CachedValues` cache (`ApplicationController.integrator` + 16). Dia strips the Dependencies symbols, so the core reads the cache directly (`DPLabCachedDependency`).
+- `ADKClient._ensureWebContentsCreated` is at offset 176. Its type is `(WebContentFrameIdentifier, WindowID, BrowserContextID, TabSessionID?, WebContentConfiguration) -> AnyPublisher<WebContentCreationResult, Never>`. The live closure is `0x108270590` with an `ADKClientLive` context. Registers: x0,x1 frame id String; x2,x3 window id String; x4 pointer to a 40-byte `BrowserContextID`; x5 session id and w6 its nil tag; x7 pointer to a 36-byte `WebContentConfiguration`; x20 the context.
+- The publisher is `Deferred<Future>`, so nothing happens until a subscriber comes. The core subscribes with Combine's own `sink` (`DPSinkCreationResult`).
+- `allBrowserContextIDs` gives the 40-byte context ids. A named profile holds its folder name and id; Default holds zeros.
+- `getWebContents(frame)` gives the `ArcWebContents`. Its `navigationController` answers `load:initiatorOrigin:`.
+- `TabQueryUtilities._tab` (offset 144) reads a `TabModel`. `Identifier<TabModel>` wraps a String, not a UUID: a UUID passed as two words crashed lab2 in `String.hash`.
+- Each `WindowBrowserContextController` (one for each space context of a window, also for a hidden space) holds `tabQueryUtilities`, `tabStoreUtilities` (with `_createTab(TabModel, InsertionLocation)`), `contentPaneControllers` and `contentTabBindingControllers`. A hidden space has no content pane controllers.
+
+Goal 1, load a sleeping tab of a hidden space in place: partly works.
+
+- `ensureWebContentsCreated` with the hidden context, then `load:initiatorOrigin:`, makes a live page in the hidden space's Chromium browser. No window moved, and the DOM answered `evaluate`.
+- Dia does not bind that page to the tab. When the space shows, `ContentPaneRouter` makes a new `WebContentController` with a fresh `webContentID` and a new page. ADK also ignores the TabSessionID of a live page: it makes a blank one (`wasRestored` false).
+- A tab counts as loaded for Dia only when its space's controller has a content pane controller for it. Dia makes those only for a shown space. The route that makes one for a hidden space is still open.
+
+Goal 2, a new tab with a real row in a hidden space: not done. `tabStoreUtilities._createTab` on the hidden space's controller is the next route to test.
+
 ## Install the tweak
 
 DiaTweaks must be installed first, from source at a commit you reviewed.
