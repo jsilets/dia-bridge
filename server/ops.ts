@@ -65,14 +65,49 @@ const rowTimers = new Map<number, Timer[]>();
 async function rowIds(ctx: Ctx, tabId: number): Promise<{ tab?: string; content?: string } | null> {
   if (!(await hostAvailable())) return null;
   if (!diaTabIds.has(tabId) || !contentIds.has(tabId)) {
-    const t = await getTab(ctx, tabId).catch(() => null);
-    if (!t) return null;
-    const r: any = await hostCall("tabstate", { tab: t.title }).catch(() => null);
-    const content = /contentID: ([0-9A-F-]{36})/.exec(String(r?.state ?? ""))?.[1];
-    if (content) contentIds.set(tabId, content);
-    if (typeof r?.tabID === "string") diaTabIds.set(tabId, r.tabID);
+    // One lookup per tab at a time: the title trick below must not run twice at once.
+    let p = rowLookups.get(tabId);
+    if (!p) { p = lookUpRow(ctx, tabId).finally(() => rowLookups.delete(tabId)); rowLookups.set(tabId, p); }
+    await p;
   }
   return { tab: diaTabIds.get(tabId), content: contentIds.get(tabId) };
+}
+const rowLookups = new Map<number, Promise<void>>();
+// Finds Dia's own tab id for a Chromium tab, never by its title alone: two tabs can share a title
+// (measured: two "The Internet" rows made the title lookup fail, so no signal showed).
+// 1. Dia's scripting model lists every tab of every space with its id and URL. One tab with this URL is the answer.
+// 2. More than one: this tab gets a unique title for a moment, and the scripting model names the tab that has it.
+async function lookUpRow(ctx: Ctx, tabId: number) {
+  const diaTabs = async (titles: boolean): Promise<any[]> =>
+    ((await hostCall("spacetabs", { all: true, titles }).catch(() => [])) as any[]).flatMap(s => s?.tabs ?? []);
+  let id = diaTabIds.get(tabId);
+  if (!id) {
+    const t = await getTab(ctx, tabId).catch(() => null);
+    if (!t) return;
+    const sameUrl = (await diaTabs(false)).filter(x => x.url === t.url);
+    if (sameUrl.length === 1) id = String(sameUrl[0].id);
+    else id = await diaTabByMark(ctx, tabId, () => diaTabs(true));
+    if (!id) return;
+    diaTabIds.set(tabId, id);
+  }
+  const r: any = await hostCall("tabstate", { tab: id }).catch(() => null);
+  const content = /contentID: ([0-9A-F-]{36})/.exec(String(r?.state ?? ""))?.[1];
+  if (content) contentIds.set(tabId, content);
+}
+async function diaTabByMark(ctx: Ctx, tabId: number, diaTabs: () => Promise<any[]>): Promise<string | undefined> {
+  const mark = `dia-bridge ${crypto.randomUUID().slice(0, 8)}`;
+  const set = (expr: string) => cdp(ctx, tabId, "Runtime.evaluate", { returnByValue: true, expression: expr }).catch(() => null);
+  const old: any = await set(`(() => { const o = document.title; document.title = ${JSON.stringify(mark)}; return o; })()`);
+  if (!old) return;
+  try {
+    for (let i = 0; i < 20; i++) {
+      const hit = (await diaTabs()).filter(x => x.title === mark);
+      if (hit.length === 1) return String(hit[0].id);
+      await sleep(100);
+    }
+  } finally {
+    await set(`document.title = ${JSON.stringify(String(old.result?.value ?? ""))}`);
+  }
 }
 // endWithGroup: the core ends the signals when the row leaves its group (Dia sends no event for a removed group).
 async function rowSignal(ctx: Ctx, tabId: number, set: Record<string, unknown>, endWithGroup = false) {
