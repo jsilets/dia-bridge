@@ -91,6 +91,17 @@ The dia-bridge logo in Dia's toolbar is a hexagon with three dots. It shows what
 
 The daemon sends the state to the extension, and the extension draws each frame.
 
+## Needs you
+
+dia-bridge decides when a tab needs the user. The agent does not have to remember to ask. After `navigate`, `click`, and `type` with `submit`, the bridge checks the page for a password field, a one-time code field, card fields, or a captcha. When it finds one:
+
+- The agent group turns into "<Agent> · needs you", and its icon changes to a bell.
+- macOS shows a notification.
+- The action returns `needsUser`, and every later action on that tab fails with the same message. The message tells the agent to say in its chat what it needs, then to call `wait_for_user`.
+- `type` never types into a password, one-time code, or card field.
+
+The bridge checks the page again every 1.5 seconds. When the step is gone, it puts the group back to "<Agent> · working" with the dot ring icon, and `wait_for_user` returns.
+
 ## No debug bar
 
 The AgentHost tweak starts Dia with `--silent-debugger-extension-api`, so Dia shows no "started debugging this browser" bar. The logo and the agent groups show agent work instead. The tweak also adds `--enable-applescript-javascript`. Relaunch Dia once after `scripts/install-tweak` to apply both flags.

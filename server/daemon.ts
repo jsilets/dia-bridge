@@ -211,7 +211,7 @@ setInterval(async () => {
 let ui = { mode: "idle", count: 0 };
 function uiState(prev: string) {
   const agents = new Set([...state.work.values()].map(w => w.agent));
-  const need = [...state.handoffs.values()].some(h => !h.done);
+  const need = [...state.handoffs.values()].some(h => !h.done) || state.needs.size > 0;
   if (need) return { mode: "need", count: agents.size };
   if (agents.size && !state.stopped) return { mode: "working", count: agents.size };
   return { mode: prev === "working" || prev === "need" ? "done" : "idle", count: 0 };

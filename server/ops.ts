@@ -19,6 +19,7 @@ export const state = {
   agentGroups: new Map<string, number>(),            // `${agent}:${windowId}` -> groupId for tabs the agent opened
   handoffs: new Map<string, { message: string; done: boolean; tabId?: number; created: number }>(),
   agentWindows: new Set<number>(),                   // Chromium window ids of the hidden agent window, one per profile
+  needs: new Map<number, { agent: string; reason: string; since: number }>(), // tabs that wait for the user's own hands
 };
 type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened" | "hidden"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string };
 
@@ -33,6 +34,75 @@ export function agentLabel(agent: string): string {
 }
 const groupTitle = (agent: string) => `${agentLabel(agent)} · working`;
 const groupColor = (agent: string) => COLORS[agentLabel(agent).toLowerCase()] ?? "grey";
+
+// ---------- needs you ----------
+// dia-bridge decides when a tab needs the user, not the agent. After each action it checks the page
+// for a step only the user may do. The tab's agent group then turns into "<Agent> · needs you" with
+// a bell icon, and every action on the tab stops until the step is gone.
+const BLOCKER_JS = `(() => {
+  const vis = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  const any = sel => [...document.querySelectorAll(sel)].some(vis);
+  if (any('input[type=password]')) return 'a password';
+  if (any('input[autocomplete=one-time-code]')) return 'a one-time code';
+  if (any('input[autocomplete^=cc-], input[name*=cardnumber i], input[name*=card_number i]')) return 'card details';
+  if (any('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"]')) return 'a captcha';
+  return '';
+})()`;
+const needsTitle = (agent: string) => `${agentLabel(agent)} · needs you`;
+
+async function blockerOf(ctx: Ctx, tabId: number): Promise<string> {
+  try {
+    const r = await cdp(ctx, tabId, "Runtime.evaluate", { expression: BLOCKER_JS, returnByValue: true });
+    return String(r.result?.value ?? "");
+  } catch { return ""; }
+}
+
+async function markGroup(ctx: Ctx, tabId: number, title: string, icon: string) {
+  const tab = await getTab(ctx, tabId).catch(() => null);
+  if (!tab || tab.groupId < 0) return;
+  await call(ctx, "tabGroups.update", tab.groupId, { title }).catch(() => {});
+  await sleep(250);
+  await setGroupIcon(tab.title, icon);
+}
+
+function needsMessage(tabId: number) {
+  const n = state.needs.get(tabId)!;
+  return `The page asks for ${n.reason}. Agents must not enter it. Dia now shows the user that tab ${tabId} needs them. Tell the user in your chat what you need, then call wait_for_user with tabId ${tabId}.`;
+}
+
+// Runs after an action. Returns the message for the agent when the tab now needs the user.
+async function checkNeeds(ctx: Ctx, tabId: number): Promise<string | undefined> {
+  if (state.needs.has(tabId)) return needsMessage(tabId);
+  const reason = await blockerOf(ctx, tabId);
+  if (!reason) return;
+  state.needs.set(tabId, { agent: ctx.agent, reason, since: Date.now() });
+  await markGroup(ctx, tabId, needsTitle(ctx.agent), "bell");
+  const note = `${agentLabel(ctx.agent)} needs you: the page asks for ${reason}.`;
+  Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-bridge"`]);
+  watchNeeds(ctx, tabId);
+  return needsMessage(tabId);
+}
+
+// Clears "needs you" when the step is gone: the page moved on, or the tab closed.
+function watchNeeds(ctx: Ctx, tabId: number) {
+  const tick = async () => {
+    const n = state.needs.get(tabId);
+    if (!n) return;
+    const tab = await getTab(ctx, tabId).catch(() => null);
+    if (!tab) { state.needs.delete(tabId); return; }
+    if (tab.status === "complete" && !(await blockerOf(ctx, tabId))) {
+      state.needs.delete(tabId);
+      await markGroup(ctx, tabId, groupTitle(n.agent), "circlesInHexagon");
+      return;
+    }
+    setTimeout(tick, 1500);
+  };
+  setTimeout(tick, 1500);
+}
+
+function refuseIfNeeds(tabId: number) {
+  if (state.needs.has(tabId)) throw new Error(needsMessage(tabId));
+}
 
 // ---------- small wrappers ----------
 const call = (ctx: Ctx, path: string, ...args: unknown[]) => ctx.ext.call("call", [path, args]);
@@ -384,30 +454,44 @@ export const TOOLS: Tool[] = [
       state.refs.delete(tabId);
       await sleep(300);
       const t = await waitLoaded(ctx, tabId);
-      return { tabId, title: t.title, url: t.url };
+      const needsUser = await checkNeeds(ctx, tabId);
+      return { tabId, title: t.title, url: t.url, ...(needsUser ? { needsUser } : {}) };
     } },
   { name: "snapshot", description: "Read a tab as a list of elements with refs like [e5]. Use the refs with click and type. Works on background tabs.",
     input: { tabId: num("Tab") }, required: ["tabId"], run: (ctx, a) => snapshot(ctx, needTab(a)) },
   { name: "click", description: "Click an element by ref from the latest snapshot. Trusted input, background tab, no real mouse.",
     input: { tabId: num("Tab"), ref: str("Ref like e5"), double: bool("Double click") }, required: ["tabId", "ref"], async run(ctx, a) {
       const tabId = needTab(a);
+      refuseIfNeeds(tabId);
       const p = await centerOf(ctx, tabId, refNode(tabId, a.ref));
       await mouseClick(ctx, tabId, p.x, p.y, a.double ? 2 : 1);
-      return `clicked ${a.ref}`;
+      await sleep(600);
+      const needsUser = await checkNeeds(ctx, tabId);
+      return needsUser ? { clicked: a.ref, needsUser } : `clicked ${a.ref}`;
     } },
   { name: "type", description: "Focus an element by ref and type text into it. Set clear to replace what is there. Set submit to press Enter after.",
     input: { tabId: num("Tab"), ref: str("Ref like e5"), text: str("Text to type"), clear: bool("Replace the current value"), submit: bool("Press Enter after") },
     required: ["tabId", "ref", "text"], async run(ctx, a) {
       const tabId = needTab(a);
+      refuseIfNeeds(tabId);
       const backendNodeId = refNode(tabId, a.ref);
       await cdp(ctx, tabId, "DOM.focus", { backendNodeId });
+      const field = await cdp(ctx, tabId, "Runtime.evaluate", { returnByValue: true,
+        expression: "(e => e ? [e.type || '', e.autocomplete || '', e.name || ''].join('|').toLowerCase() : '')(document.activeElement)" });
+      if (/^password\||one-time-code|\|cc-|card.?number/.test(String(field.result?.value ?? "")) && (await checkNeeds(ctx, tabId) ?? true))
+        throw new Error(state.needs.has(tabId) ? needsMessage(tabId) : "Agents must not type into this field. Ask the user to fill it.");
       if (a.clear) {
         const { object } = await cdp(ctx, tabId, "DOM.resolveNode", { backendNodeId });
         await cdp(ctx, tabId, "Runtime.callFunctionOn", { objectId: object.objectId,
           functionDeclaration: "function(){ if ('value' in this) { this.value=''; this.dispatchEvent(new Event('input',{bubbles:true})); } else if (this.isContentEditable) this.textContent=''; }" });
       }
       await cdp(ctx, tabId, "Input.insertText", { text: a.text });
-      if (a.submit) await pressKey(ctx, tabId, "Enter");
+      if (a.submit) {
+        await pressKey(ctx, tabId, "Enter");
+        await sleep(800);
+        const needsUser = await checkNeeds(ctx, tabId);
+        if (needsUser) return { typed: a.ref, needsUser };
+      }
       return `typed into ${a.ref}`;
     } },
   { name: "press", description: "Press a key in a tab: Enter, Tab, Escape, Backspace, arrows, PageUp, PageDown.",
@@ -463,6 +547,14 @@ export const TOOLS: Tool[] = [
       const note = `${agentLabel(ctx.agent)} needs you: ${String(a.message).slice(0, 180)}`;
       Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-bridge"`]);
       return { token, cardTabId: card.id };
+    } },
+  { name: "wait_for_user", description: "Wait until a tab no longer needs the user (dia-bridge clears it when the page moves on). Call it after an action returns needsUser.",
+    input: { tabId: num("The tab"), timeoutSec: num("Default 600") }, required: ["tabId"],
+    async run(_ctx, a) {
+      const tabId = needTab(a);
+      const end = Date.now() + (a.timeoutSec ?? 600) * 1000;
+      while (Date.now() < end) { if (!state.needs.has(tabId)) return "the user is done; continue"; await sleep(500); }
+      return "still waiting: the user has not finished";
     } },
   { name: "handoff_wait", description: "Wait until the user marks a handoff as done.", input: { token: str("From handoff"), timeoutSec: num("Default 600") }, required: ["token"],
     async run(ctx, a) {
