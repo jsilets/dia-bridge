@@ -47,6 +47,8 @@ let pageAsks = "";                      // what the page's blocker check finds, 
 let focusedField = "email|email|email"; // type|autocomplete|name of the focused field
 function cdpCall(tabId: number, method: string, params: any) {
   cdpLog.push({ tabId, method, params });
+  const setsTitle = method === "Runtime.evaluate" ? /document\.title = ("(?:[^"\\]|\\.)*")/.exec(params.expression) : null;
+  if (setsTitle) { const t = tabs.find(t => t.id === tabId)!; const old = t.title; t.title = JSON.parse(setsTitle[1]); return { result: { value: old } }; }
   if (method === "Runtime.evaluate" && params.expression.includes("input[type=password]")) return { result: { value: pageAsks } };
   if (method === "Runtime.evaluate" && params.expression.includes("document.activeElement")) return { result: { value: focusedField } };
   if (bigText && method === "Runtime.evaluate") return { result: { value: bigText } };
@@ -257,7 +259,9 @@ function startFakeHost() {
           const req = JSON.parse(line);
           hostCalls.push(req);
           if (req.cmd === "pagecursor") cdpLog.push({ method: `host:pagecursor:${req.action}`, params: req });  // its order among the page input
-          const res = req.cmd === "tabstate" ? { tabID: `DIA-${req.tab}`, state: "contentID: 0000AAAA-0000-0000-0000-00000000000A" }
+          // Dia's scripting model: every tab with Dia's own id. The fake names a tab DIA-<Chromium id>.
+          const res = req.cmd === "spacetabs" ? [{ space: "Work", tabs: tabs.map(t => ({ id: `DIA-${t.id}`, url: t.url, ...(req.titles ? { title: t.title } : {}) })) }]
+            : req.cmd === "tabstate" ? { tabID: req.tab, state: "contentID: 0000AAAA-0000-0000-0000-00000000000A" }
             : req.cmd === "pagecursor" ? { shown: 1, flight: req.action === "hide" ? 0 : 0.05 } : { ok: true };
           s.write(JSON.stringify({ id: req.id, ok: true, res }) + "\n");
         }
@@ -276,7 +280,7 @@ test("the row signals are kept, and the done check of an agent's own tab ends wi
     await Bun.sleep(100);
     const acting = statusCalls().at(-1);
     expect(acting).toMatchObject({ keep: true, endWithGroup: false, set: { cursor: true, doneStickerCount: 0, isAgentUnread: false } });
-    expect(acting.tab).toBe("DIA-https://kept.test/");  // the fake names the row by the tab title
+    expect(acting.tab).toBe(`DIA-${tabId}`);  // found by its URL, the only tab with it
 
     hostCalls.length = 0;
     await callTool("finish", { tabId }, "claude-code");
@@ -324,5 +328,19 @@ test("click and type move Dia's agent hand to the element first, and finish hide
     hostCalls.length = 0;
     await callTool("finish", { tabId: 2 });
     expect(hostCalls.filter(c => c.cmd === "pagecursor").map(c => c.action)).toEqual(["hide"]);
+  } finally { host.stop(true); }
+});
+
+test("two tabs with the same URL and title still get the right row", async () => {
+  const host = startFakeHost();
+  try {
+    const a = await callTool("tab_open", { url: "https://twin.test/" }, "claude-code");
+    const b = await callTool("tab_open", { url: "https://twin.test/" }, "claude-code");
+    for (const id of [a.tabId, b.tabId]) tabs.find(t => t.id === id)!.title = "Twin";
+    hostCalls.length = 0;
+    await callTool("navigate", { tabId: b.tabId, url: "https://twin.test/" }, "claude-code");
+    await Bun.sleep(100);
+    expect(statusCalls().at(-1)!.tab).toBe(`DIA-${b.tabId}`);
+    expect(tabs.find(t => t.id === b.tabId)!.title).toBe("Twin");  // the short unique title is gone again
   } finally { host.stop(true); }
 });
