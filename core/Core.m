@@ -766,8 +766,28 @@ static void DPNest(NSString *tab, DPReplyBlock reply) {
     });
 }
 
-// Sets or clears the icon of the group that holds `tab`. The picker opens hidden, gets one press, and closes.
-static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply) {
+// SwiftUI builds the accessibility elements of an NSHostingView only when its accessibilityEnabled
+// flag is on. The flag stays off until an outside accessibility client, such as VoiceOver or an
+// AX tool, asks the app. In a fresh Dia the icon picker therefore has no buttons to find
+// (measured 2026-12-24: AXPopover > AXGroup and nothing more). The core turns the flag on for the
+// picker's own hosting views only. The property is Swift, so the core calls its setter by symbol.
+typedef void (*DPSwiftBoolSetter)(bool value, void *view __attribute__((swift_context))) __attribute__((swiftcall));
+static void DPEnableHostingAX(NSView *view, int depth) {
+    static DPSwiftBoolSetter set;
+    if (!set) set = (DPSwiftBoolSetter)dlsym(RTLD_DEFAULT, "$s7SwiftUI13NSHostingViewC20accessibilityEnabledSbvsTj");
+    if (!set || !view || depth > 16) return;
+    for (Class c = view.class; c; c = class_getSuperclass(c))
+        if (strstr(class_getName(c), "NSHostingView")) { set(true, (__bridge void *)view); break; }
+    for (NSView *kid in view.subviews) DPEnableHostingAX(kid, depth + 1);
+}
+
+static BOOL DPAXIsButton(id el, NSString *label) {
+    return [DPAXRole(el) isEqualToString:NSAccessibilityButtonRole] && (!label || [DPAXLabel(el) isEqualToString:label]);
+}
+
+// Opens the icon picker of the group that holds `tab`, hidden, and gives it to `body` with a block that
+// closes it and replies. The picker is never visible and the window keeps its first responder.
+static void DPWithIconPicker(NSString *tab, DPReplyBlock reply, void (^body)(NSWindow *picker, DPReplyBlock close)) {
     NSString *error = nil;
     NSMenuItem *item = DPItemFor(@"group", tab, @"Add Icon…|Change Icon…", &error);
     if (!item) return reply(nil, error);
@@ -778,29 +798,65 @@ static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply
     __block NSWindow *picker = nil;
     DPPoll(1.5, ^BOOL { picker = DPVisiblePopover(); if (picker) picker.alphaValue = 0; return picker != nil; }, ^(BOOL opened) {
         if (!opened) { DPIconInProgress = NO; DPRestoreFocus(window, before); return reply(nil, @"the icon picker did not open"); }
-        void (^close)(NSString *, NSString *) = ^(NSString *result, NSString *err) {
+        DPEnableHostingAX(picker.contentView.superview ?: picker.contentView, 0);
+        body(picker, ^(id result, NSString *err) {
             DPIconInProgress = NO;
             id pop = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityPopoverRole]; });
             if (!(pop && [pop respondsToSelector:@selector(accessibilityPerformCancel)] && [pop accessibilityPerformCancel])) [picker orderOut:nil];
             DPRestoreFocus(window, before);
-            reply(result ? @{ @"icon": result } : nil, err);
-        };
-        BOOL (^isButton)(id, NSString *) = ^BOOL(id el, NSString *label) {
-            return [DPAXRole(el) isEqualToString:NSAccessibilityButtonRole] && [DPAXLabel(el) isEqualToString:label];
-        };
+            reply(result, err);
+        });
+    });
+}
+
+// Presses the picker's "Icon" tab, so its buttons are the named icons and not the emoji.
+static void DPShowIconTab(NSWindow *picker) {
+    id tabRadio = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityRadioButtonRole] && [DPAXLabel(el) isEqualToString:@"Icon"]; });
+    if (tabRadio) [tabRadio accessibilityPerformPress];
+}
+
+// Sets or clears the icon of the group that holds `tab`. The picker opens hidden, gets one press, and closes.
+static void DPIcon(NSString *tab, NSString *icon, BOOL clear, DPReplyBlock reply) {
+    DPWithIconPicker(tab, reply, ^(NSWindow *picker, DPReplyBlock close) {
         if (clear) {
-            id trash = DPAXFind(picker, ^BOOL(id el) { return isButton(el, @""); });
-            if (!trash) return close(nil, @"no clear button: the group has no icon");
-            [trash accessibilityPerformPress];
-            return dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(@"cleared", nil); });
+            __block id trash = nil;
+            return DPPoll(1.0, ^BOOL { trash = DPAXFind(picker, ^BOOL(id el) { return DPAXIsButton(el, @""); }); return trash != nil; }, ^(BOOL found) {
+                if (!found) return close(nil, @"no clear button: the group has no icon");
+                [trash accessibilityPerformPress];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(@{ @"icon": @"cleared" }, nil); });
+            });
         }
-        id tabRadio = DPAXFind(picker, ^BOOL(id el) { return [DPAXRole(el) isEqualToString:NSAccessibilityRadioButtonRole] && [DPAXLabel(el) isEqualToString:@"Icon"]; });
-        if (tabRadio) [tabRadio accessibilityPerformPress];
+        DPShowIconTab(picker);
         __block id button = nil;
-        DPPoll(1.0, ^BOOL { button = DPAXFind(picker, ^BOOL(id el) { return isButton(el, icon); }); return button != nil; }, ^(BOOL found) {
+        DPPoll(1.0, ^BOOL { button = DPAXFind(picker, ^BOOL(id el) { return DPAXIsButton(el, icon); }); return button != nil; }, ^(BOOL found) {
             if (!found) return close(nil, [NSString stringWithFormat:@"no icon named %@", icon]);
             [button accessibilityPerformPress];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(icon, nil); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ close(@{ @"icon": icon }, nil); });
+        });
+    });
+}
+
+// Lists the names of the icons in the picker's "Icon" tab. The picker opens hidden and closes with no change.
+static void DPIconNames(NSString *tab, DPReplyBlock reply) {
+    DPWithIconPicker(tab, reply, ^(NSWindow *picker, DPReplyBlock close) {
+        DPShowIconTab(picker);
+        __block NSArray *names = @[];
+        __block NSUInteger lastCount = NSNotFound;
+        // Done when the list has names and is the same size twice in a row.
+        DPPoll(1.5, ^BOOL {
+            NSMutableOrderedSet *found = [NSMutableOrderedSet orderedSet];
+            DPAXWalk(picker, 0, ^BOOL(id el) {
+                NSString *label = DPAXLabel(el);
+                if (DPAXIsButton(el, nil) && label.length) [found addObject:label];
+                return found.count > 5000;
+            });
+            BOOL stable = found.count && found.count == lastCount;
+            lastCount = found.count;
+            names = found.array;
+            return stable;
+        }, ^(BOOL ok) {
+            if (!names.count) return close(nil, @"the icon picker has no named icons");
+            close(@{ @"count": @(names.count), @"names": names }, nil);
         });
     });
 }
@@ -1597,6 +1653,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     if (!tab && ![cmd isEqualToString:@"statefields"]) return reply(nil, @"tab is required");
     if ([cmd isEqualToString:@"nest"]) return DPNest(tab, reply);
+    if ([cmd isEqualToString:@"iconnames"]) return DPIconNames(tab, reply);
     if ([cmd isEqualToString:@"icon"]) return DPIcon(tab, [req[@"icon"] isKindOfClass:NSString.class] ? req[@"icon"] : @"circlesInHexagon", [req[@"clear"] boolValue], reply);
     if ([cmd isEqualToString:@"items"] || [cmd isEqualToString:@"run"]) {
         NSString *error = nil;

@@ -31,6 +31,7 @@ Status: early. The tab, page and handoff tools pass tests against a fake extensi
 - Dia 1.63 draws the sidebar as one flat collection view. An open group is one tall cell, and its tabs are cells laid over it. Only rows on screen have views.
 - Dia builds a group's menu in `rightMouseDown:` and shows it at once. A tab row's `rightMouseDown:` shows a real menu through AppKit's own path, so the core never sends one to a tab row.
 - A menu item holds its menu weakly. The menu must stay alive while the item runs, or the run does nothing.
+- SwiftUI builds the accessibility elements of a hosting view only when the view's `accessibilityEnabled` flag is on. An outside accessibility client turns it on. In a freshly launched Dia the icon picker has no buttons for the core to find. The core sets the flag on the picker's own hosting views, so no outside client is necessary.
 - `chrome.tabGroups` is flat. It cannot nest groups or set an icon ("Unexpected property: 'icon'").
 
 ## Set up
@@ -73,7 +74,7 @@ bun server/cli.ts click --tabId 123 --ref e5
 | `work_on_tab`, `finish` | Mark one of your tabs as in use, then put it back where it was. In your group, the agent makes a nested group. It never edits your group. |
 | `navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `read_text`, `evaluate`, `wait_for`, `screenshot` | Read and use a page by element refs (`e5`), in a background tab. |
 | `handoff`, `handoff_wait` | Ask you to do a step only you can do (CAPTCHA, 2FA). |
-| `sidebar`, `sidebar_menu`, `group_icon` | Sidebar control through AgentHost. |
+| `sidebar`, `sidebar_menu`, `group_icon`, `group_icon_names` | Sidebar control through AgentHost. `group_icon_names` lists the icon names that `group_icon` accepts. |
 
 The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. If the repo sits under `~/Documents`, macOS can ask once for Documents access for `bun`.
 
