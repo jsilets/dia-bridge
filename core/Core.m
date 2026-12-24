@@ -1997,9 +1997,10 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(out, nil);
     }
     // Test-lab: show agent states on a sidebar row. {"tab": Dia tab id, or "row": index, "set": {...}, "fields": true}
-    if ([cmd isEqualToString:@"agentstatus"]) {  // lab only: {tab, content, set:{isAgentWorking, isWaitingForUser, isAgentUnread, doneStickerCount, cursor, toolLabel, subtitle, isStatusText}}
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"agentstatus works only in the lab Dia");
-        NSView *row = DPTabRowByID(req[@"tab"], NULL);
+    // Dia's own agent signals on a tab row, written at their source so they survive every row rebuild.
+    // {tab: Dia tab id or title, content, set:{isAgentWorking, isWaitingForUser, waitingQuestion, isAgentUnread, doneStickerCount, cursor}, push}
+    if ([cmd isEqualToString:@"agentstatus"]) {
+        NSView *row = tab ? (DPTabRowByID(tab, NULL) ?: DPTabRow(tab)) : nil;
         if (!row) return reply(nil, @"no row");
         NSString *err = nil;
         NSDictionary *set = req[@"set"] ?: @{};
@@ -2023,12 +2024,13 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return reply(r, nil);
     }
     if ([cmd isEqualToString:@"tabstate"]) {
-        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"]) return reply(nil, @"tabstate works only in the lab Dia");
-        NSView *row = req[@"tab"] ? DPTabRowByID(req[@"tab"], NULL) : DPAllTabRows()[MIN((NSUInteger)[req[@"row"] intValue], DPAllTabRows().count - 1)];
+        if (![NSBundle.mainBundle.bundleIdentifier hasSuffix:@".lab"] && [req[@"set"] count]) return reply(nil, @"tabstate sets values only in the lab Dia; it reads anywhere");
+        NSView *row = tab ? (DPTabRowByID(tab, NULL) ?: DPTabRow(tab)) : DPAllTabRows()[MIN((NSUInteger)[req[@"row"] intValue], DPAllTabRows().count - 1)];
         if (!row) return reply(nil, @"no row");
         if ([req[@"fields"] boolValue]) return reply(DPSwiftStructFields(DPSwiftMetadata("5TabUI19TabContentViewModelC5StateV")), nil);
         NSString *err = nil;
         NSDictionary *r = DPTabStateSet(row, req[@"set"] ?: @{}, &err);
+        if (r) { NSMutableDictionary *m = [r mutableCopy]; m[@"tabID"] = DPRowTabID(row) ?: [NSNull null]; r = m; }
         return r ? reply(r, nil) : reply(nil, err);
     }
     // Test-lab: render a view to a PNG in-process, with nothing on screen. {"what": "row"|"sidebar"|"window", "tab" or "row", "path", "scale"}

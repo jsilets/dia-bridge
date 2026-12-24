@@ -36,6 +36,7 @@ function tabsCall(path: string, args: any[]): any {
     case "tabs.remove": tabs.splice(tabs.findIndex(t => t.id === a), 1); return;
     case "tabGroups.update": Object.assign(groups.get(a), b); return groups.get(a);
     case "tabGroups.query": return [...groups.values()];
+    case "tabGroups.get": { const g = groups.get(a); if (!g) throw new Error("No group"); return g; }
     case "windows.getAll": return [{ id: 9, focused: false }];
   }
   throw new Error(`fake: ${path}`);
@@ -232,4 +233,14 @@ test("a large reply reaches the caller whole", async () => {
   const text = await callTool("read_text", { tabId: 2, max: 400_000 });
   bigText = undefined;
   expect(text.length).toBe(big.length);
+});
+
+test("work_on_tab on a tab already in an agent group keeps it there", async () => {
+  const { tabId } = await callTool("tab_open", { url: "https://again.test/" }, "claude-code");
+  const groupId = tabs.find(t => t.id === tabId)!.groupId;
+  const before = groups.size;
+  const r = await callTool("work_on_tab", { tabId }, "claude-code");
+  expect(r.agentGroup).toBe(groupId);
+  expect(groups.size).toBe(before);
+  expect(tabs.find(t => t.id === tabId)!.groupId).toBe(groupId);
 });

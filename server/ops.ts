@@ -45,6 +45,47 @@ const AGENT_NAMES = new Set(["Claude", "Codex", "Gemini", "Cursor", "GPT"]);
 function setLine(ctx: Ctx, tabId: number, text: string) {
   if (state.needs.has(tabId) && !text.startsWith("Needs")) return; // the user's step stays on show until it is done
   state.lines.set(tabId, { agent: ctx.agent, text: text.replace(/\s+/g, " ").trim().slice(0, 80), at: Date.now() });
+  if (!text.startsWith("Needs")) acting(ctx, tabId);
+}
+
+// ---------- Dia's own agent signals on the tab row ----------
+// The core writes them where Dia computes the row, so they survive every redraw:
+//   the agent acts now          -> the hand cursor
+//   the agent holds the tab     -> the "•••" pill (2.5 s after its last action; off after 2 minutes idle)
+//   the tab needs the user      -> the blue dot and an italic line, such as "Needs your password"
+//   the agent finished the tab  -> the done check; Dia clears it when the user opens the tab
+const contentIds = new Map<number, string>();
+const diaTabIds = new Map<number, string>();  // Chromium tab id -> Dia's own tab id, so a changing title does not lose the row
+const rowTimers = new Map<number, Timer[]>();
+async function rowSignal(ctx: Ctx, tabId: number, set: Record<string, unknown>) {
+  if (!(await hostAvailable())) return;
+  const t = await getTab(ctx, tabId).catch(() => null);
+  if (!t) return;
+  let content = contentIds.get(tabId);
+  if (!content || !diaTabIds.has(tabId)) {
+    const r: any = await hostCall("tabstate", { tab: t.title }).catch(() => null);
+    content = /contentID: ([0-9A-F-]{36})/.exec(String(r?.state ?? ""))?.[1];
+    if (content) contentIds.set(tabId, content);
+    if (typeof r?.tabID === "string") diaTabIds.set(tabId, r.tabID);
+  }
+  await hostCall("agentstatus", { tab: diaTabIds.get(tabId) ?? t.title, content, push: true, set }).catch(() => {});
+}
+function clearRowTimers(tabId: number) { for (const t of rowTimers.get(tabId) ?? []) clearTimeout(t); rowTimers.delete(tabId); }
+function acting(ctx: Ctx, tabId: number) {
+  clearRowTimers(tabId);
+  rowSignal(ctx, tabId, { cursor: true, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: false, doneStickerCount: 0 });
+  rowTimers.set(tabId, [
+    setTimeout(() => { if (!state.needs.has(tabId)) rowSignal(ctx, tabId, { cursor: false, isAgentWorking: true }); }, 2500),
+    setTimeout(() => { if (!state.needs.has(tabId)) rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false }); }, 120000),
+  ]);
+}
+function waitingRow(ctx: Ctx, tabId: number, question: string) {
+  clearRowTimers(tabId);
+  rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: true, waitingQuestion: question });
+}
+function doneRow(ctx: Ctx, tabId: number) {
+  clearRowTimers(tabId);
+  rowSignal(ctx, tabId, { cursor: false, isAgentWorking: false, isWaitingForUser: false, isAgentUnread: true, doneStickerCount: 1 });
 }
 const hostOf = (url: string) => { try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "the page"; } };
 const quoted = (tabId: number, ref: string) => { const n = state.refNames.get(tabId)?.get(ref); return n ? `"${n.slice(0, 40)}"` : ref; };
@@ -84,6 +125,7 @@ async function checkNeeds(ctx: Ctx, tabId: number): Promise<string | undefined> 
   if (!reason) return;
   state.needs.set(tabId, { agent: ctx.agent, reason, since: Date.now() });
   setLine(ctx, tabId, `Needs your ${reason.replace(/^an? /, "")}`);
+  waitingRow(ctx, tabId, state.lines.get(tabId)!.text);
   const note = `${agentLabel(ctx.agent)} needs you: the page asks for ${reason}.`;
   Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-bridge"`]);
   watchNeeds(ctx, tabId);
@@ -136,7 +178,7 @@ export function onExtEvent(ev: any) {
     state.refs.delete(ev.tabId);
     if (ev.reason === "canceled_by_user") state.stopped = { at: Date.now() };
   }
-  if (ev.event === "tabRemoved") { state.attached.delete(ev.tabId); state.refs.delete(ev.tabId); state.work.delete(ev.tabId); state.lines.delete(ev.tabId); state.needs.delete(ev.tabId); state.refNames.delete(ev.tabId); }
+  if (ev.event === "tabRemoved") { state.attached.delete(ev.tabId); state.refs.delete(ev.tabId); state.work.delete(ev.tabId); state.lines.delete(ev.tabId); clearRowTimers(ev.tabId); contentIds.delete(ev.tabId); diaTabIds.delete(ev.tabId); state.needs.delete(ev.tabId); state.refNames.delete(ev.tabId); }
 }
 
 async function waitLoaded(ctx: Ctx, tabId: number, timeoutMs = 15000) {
@@ -241,6 +283,13 @@ async function startWork(ctx: Ctx, tabId: number) {
   if (state.work.has(tabId)) return state.work.get(tabId)!;
   const tab = await getTab(ctx, tabId);
   const rec: WorkRecord = { agent: ctx.agent, mode: "wrapped", originalGroup: tab.groupId, index: tab.index, windowId: tab.windowId, agentGroup: -1 };
+  // A tab already in an agent group (from an earlier run) stays there: no group inside a group.
+  const current = tab.groupId >= 0 ? await call(ctx, "tabGroups.get", tab.groupId).catch(() => null) : null;
+  if (current && (AGENT_NAMES.has(current.title) || [...state.agentGroups.values()].includes(tab.groupId))) {
+    const own: WorkRecord = { ...rec, mode: "opened", agentGroup: tab.groupId };
+    state.work.set(tabId, own);
+    return own;
+  }
   if (tab.groupId >= 0) {
     if (!(await hostAvailable())) throw new Error("This tab is inside the user's group. A nested agent group needs the AgentHost tweak, which is not running.");
     await hostCall("nest", { tab: tab.title });
@@ -264,6 +313,7 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
   if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
   state.refs.delete(tabId);
   state.lines.delete(tabId);
+  if (rec?.mode !== "hidden") doneRow(ctx, tabId);
   if (!rec) return { tabId, restored: "nothing to restore" };
   state.work.delete(tabId);
   if (rec.mode === "hidden") {

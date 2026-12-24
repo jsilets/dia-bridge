@@ -108,7 +108,20 @@ Every agent tab has one short line that says what the agent does there. Each act
 | any action with `intent` | the agent's own words, such as "Checking the vendor portal" |
 | a step for the user | Needs your password |
 
-The agent can pass `intent` on `navigate`, `snapshot`, `click` and `type`. Without it, dia-bridge writes the line from the action, so the line never goes stale. `status` returns the lines. Dia shows them as the second line of the tab row once the native row states work in Dia (lab work in progress).
+The agent can pass `intent` on `navigate`, `snapshot`, `click` and `type`. Without it, dia-bridge writes the line from the action, so the line never goes stale. `status` returns the lines. Dia shows a second line on the row only while the tab waits for the user, so today only "Needs your …" appears in the sidebar.
+
+## Dia's own agent signals on the tab row
+
+Dia has built-in agent signals on tab rows, made for its own agents. dia-bridge turns them on for any agent:
+
+| When | Row shows |
+|---|---|
+| The agent acts in the tab | a hand cursor |
+| The agent holds the tab between actions (from 2.5 s after its last action, for up to 2 minutes) | a "•••" pill |
+| The tab needs the user | a blue dot and an italic line, such as "Needs your password" |
+| The agent finishes the tab (`finish`) | a blue check, until the user opens the tab |
+
+The core command `agentstatus` writes these values in `TabUI.TabStatusController`, the place where Dia computes the row, so they survive every redraw. It finds field offsets at run time from Swift metadata. If a Dia update renames those types, it returns an error and writes nothing. The bridge finds the row by Dia's own tab id, so a changing page title does not lose it.
 
 ## Needs you
 
