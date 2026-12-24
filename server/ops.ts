@@ -2,7 +2,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { hostAvailable, hostCall } from "./agenthost";
-import { EXT_PORT, SHOTS, SUPPORT } from "./paths";
+import { EXT_PORT, SHOTS } from "./paths";
 
 export type Ext = { call(cmd: string, arg?: unknown, timeoutMs?: number): Promise<any>; connected(): boolean; info(): any };
 export type Ctx = { ext: Ext; agent: string };
@@ -394,7 +394,6 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean) {
 // ---------- other spaces ----------
 // Dia keeps one tab list per space. The user's window shows one space; the hidden agent window
 // (made by the AgentHost core) can show any other one, with the same Chromium profile and logins.
-const noHash = (u: string) => (u ?? "").replace(/#.*$/, "");
 
 async function spaceTabs(space?: string, titles = false) {
   return hostCall("spacetabs", { ...(space ? { space } : {}), titles }) as Promise<any[]>;
@@ -405,30 +404,6 @@ async function agentWindowFor(space: string): Promise<number> {
   if (!Number.isInteger(r?.chromeWindowId)) throw new Error(`the agent window has no Chromium window for ${space}`);
   state.agentWindows.add(r.chromeWindowId);
   return r.chromeWindowId;
-}
-
-// A still picture of the user's window, for the core to show while it changes the window's view.
-// No picture when macOS cannot capture the window: then it is not on screen, and the core checks that.
-function stillOf(windowNumber: number): string | undefined {
-  const path = join(SUPPORT, "still.png");
-  const r = Bun.spawnSync(["/usr/sbin/screencapture", "-x", "-o", "-l", String(windowNumber), path]);
-  return r.exitCode === 0 ? path : undefined;
-}
-
-async function allTabIds(ctx: Ctx): Promise<Set<number>> {
-  return new Set((await call(ctx, "tabs.query", {})).map((t: any) => t.id));
-}
-
-// Runs fn while the user's window shows another space (or tab) under a still picture of itself.
-async function covered<T>(target: { space?: string; tab?: string }, windowNumber: number, fn: (chromeWindowId: number) => Promise<T>): Promise<T> {
-  const image = stillOf(windowNumber);
-  const shown = await hostCall("cover_show", { ...target, ...(image ? { image } : {}) }, 10000);
-  try { return await fn(shown.chromeWindowId); }
-  finally {
-    const back = await hostCall("cover_restore", {}, 10000);
-    if (back.userSpace !== back.userSpaceBefore || back.userTab !== back.userTabBefore)
-      throw new Error(`the user's window did not go back to its space and tab (${JSON.stringify(back)})`);
-  }
 }
 
 // ---------- Dia's own tab store (core commands, Dia 1.63) ----------
@@ -483,23 +458,10 @@ async function openInSpace(ctx: Ctx, a: any) {
     let space: any, diaTab: any;
     for (const s of spaces) for (const t of s.tabs) if (t.id === a.diaTabId) { diaTab = t; space = s; }
     if (!diaTab) throw new Error(`no Dia tab with id ${a.diaTabId} (get ids from space_tabs)`);
-    if (!a.allowCoveredSwitch) {
-      const r = await wakeNative(ctx, space, diaTab);
-      diaTabIds.set(r.tabId, diaTab.id);
-      const done = await waitLoaded(ctx, r.tabId);
-      return { tabId: r.tabId, space: space.space, where: r.woke ? "your tab, loaded in place" : "your tab, already loaded", url: done.url };
-    }
-    // A tab that Chromium has loaded is used in place. Dia gives no link from its tab id to
-    // Chromium's, so this match is by URL, and only a unique match counts.
-    const loaded = (await call(ctx, "tabs.query", {})).filter((t: any) => !state.agentWindows.has(t.windowId) && noHash(t.url) === noHash(diaTab.url));
-    if (loaded.length === 1) return { tabId: loaded[0].id, space: space.space, where: "your tab, already loaded", matchedBy: "url" };
-    // Otherwise Dia loads it when its window shows it: show it under a still picture, then go back.
-    // The new Chromium tab is the one that was not there before, so this match is exact.
-    const before = await allTabIds(ctx);
-    await covered({ tab: a.diaTabId }, space.windowNumber, async () => sleep(300));
-    const fresh = (await call(ctx, "tabs.query", {})).filter((t: any) => !before.has(t.id));
-    if (fresh.length !== 1) throw new Error(`Dia loaded ${fresh.length} new tabs for that id; expected 1`);
-    return { tabId: fresh[0].id, space: space.space, where: "your tab, loaded in place" };
+    const r = await wakeNative(ctx, space, diaTab);
+    diaTabIds.set(r.tabId, diaTab.id);
+    const done = await waitLoaded(ctx, r.tabId);
+    return { tabId: r.tabId, space: space.space, where: r.woke ? "your tab, loaded in place" : "your tab, already loaded", url: done.url };
   }
   if (!a.space || !a.url) throw new Error("give diaTabId, or space and url");
   if (a.background) {
@@ -512,15 +474,7 @@ async function openInSpace(ctx: Ctx, a: any) {
   }
   const space = spaces.find((s: any) => s.space === a.space);
   if (!space) throw new Error(`no space named ${a.space}`);
-  // A new tab joins the space its window shows, so show that space for a moment, under the picture.
-  const make = async (windowId: number) => {
-    const tab = await call(ctx, "tabs.create", { windowId, url: a.url, active: false });
-    await call(ctx, "tabs.update", tab.id, { autoDiscardable: false });
-    const g = await agentGroupFor(ctx, tab.id, tab.windowId);
-    state.work.set(tab.id, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
-    return tab;
-  };
-  if (!space.shown && !a.allowCoveredSwitch) {
+  if (!space.shown) {
     const r = await newTabNative(ctx, space, a.url);
     diaTabIds.set(r.tabId, r.diaTabId);
     const tab = await getTab(ctx, r.tabId);
@@ -530,8 +484,11 @@ async function openInSpace(ctx: Ctx, a: any) {
     const done = await waitLoaded(ctx, r.tabId);
     return { tabId: r.tabId, diaTabId: r.diaTabId, space: a.space, where: "new tab in the agent's group", url: done.url };
   }
-  const tab = space.shown ? await make((await hostCall("shownwindow", { window: space.window })).chromeWindowId)
-                          : await covered({ space: a.space }, space.windowNumber, make);
+  // The space the user sees: a plain new tab in that window, in the agent's group.
+  const tab = await call(ctx, "tabs.create", { windowId: (await hostCall("shownwindow", { window: space.window })).chromeWindowId, url: a.url, active: false });
+  await call(ctx, "tabs.update", tab.id, { autoDiscardable: false });
+  const g = await agentGroupFor(ctx, tab.id, tab.windowId);
+  state.work.set(tab.id, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
   const done = await waitLoaded(ctx, tab.id);
   return { tabId: tab.id, space: a.space, where: "new tab in the agent's group", url: done.url };
 }
