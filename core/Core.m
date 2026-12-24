@@ -1859,6 +1859,55 @@ static id DPLabAppController(void) {
     if (!tab) return nil;
     return DPLabStep(DPLabRoot(@"tabdelegate", [tab valueForKey:@"tabId"]), @"delegate");
 }
+// The Dia tab and content pane that hold a Chromium tab. A content pane's tabSessionID is the Chromium tab id
+// (measured in lab2, 2026-12-24: 4 of 4 tabs, in the shown space, woken in a hidden space, and new in a hidden space).
+// It asks each window's WindowBrowserContextControllers (one per profile) for every tab that Dia's scripting
+// model lists in any space of that window, drawn or not, with TabQueryUtilities._tab. It reads typed fields
+// only (pane id at +0, tabSessionID at +104 with its tag at +112) and destroys each TabModel copy it gets.
+static NSString *DPLabSwiftStr(uint64_t w0, uint64_t w1);
+static NSDictionary *DPDiaTabForSession(uint64_t session, NSString **err) {
+    const void *tabMeta = DPSwiftMetadata("9TabModels0A5ModelV"), *paneMeta = DPSwiftMetadata("9TabModels19TabContentPaneModelV");
+    if (!tabMeta || !paneMeta || DPSwiftSize(tabMeta) > 1024) { *err = @"missing type metadata"; return nil; }
+    size_t stride = *(size_t *)((uint8_t *)((void **)paneMeta)[-1] + 0x48);
+    void (*destroy)(void *, const void *) = DPVWT(tabMeta, 1);
+    typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+    for (id sw in [NSApp valueForKey:@"appleScriptWindows"]) {
+        NSWindow *w = DPWindowWithID([sw valueForKey:@"windowId"]);
+        id ctls = w ? DPLabStep(DPLabStep(DPLabStep(w.windowController, @"viewModel"), @"delegate"), @"!windowBrowserContextControllers") : nil;
+        if (!ctls) continue;
+        NSMutableOrderedSet *ids = [NSMutableOrderedSet orderedSet];
+        for (id prof in [sw valueForKey:@"appleScriptProfiles"]) for (id t in [prof valueForKey:@"appleScriptTabs"]) {
+            id tid = [t valueForKey:@"tabId"];
+            if ([tid isKindOfClass:NSString.class]) [ids addObject:tid];
+        }
+        for (int i = 0; i < 8 && ids.count; i++) {
+            id c = DPLabStep(ctls, [NSString stringWithFormat:@"{%d", i]);
+            Ivar qv = c ? class_getInstanceVariable(object_getClass(c), "tabQueryUtilities") : NULL;
+            if (!qv) continue;
+            uint8_t *q = (uint8_t *)(__bridge void *)c + ivar_getOffset(qv);
+            for (NSString *tid in ids.array) {
+                uint8_t model[1024] = { 0 };
+                DPSwiftStr t = DPSwiftString(tid);
+                ((TabFn)DPLabWord(q + 144))(model, t.a, t.b, (void *)DPLabWord(q + 152));
+                if (!DPLabWord(model + 8)) continue;  // .none: this controller does not hold the tab
+                [ids removeObject:tid];
+                NSString *hit = nil;
+                uint8_t *vals = (uint8_t *)DPLabWord(model + 56);
+                long n = vals ? (long)DPLabWord(vals + 16) : 0;
+                for (long k = 0; k < n && k < 16 && !hit; k++) {
+                    uint8_t *pn = vals + 32 + stride * k, tag = 1;
+                    DPLabRead(pn + 112, &tag, 1);
+                    if (tag == 0 && DPLabWord(pn + 104) == session) hit = DPLabSwiftStr(DPLabWord(pn), DPLabWord(pn + 8));
+                }
+                destroy(model, tabMeta);
+                if (hit) return @{ @"tab": tid, @"pane": hit, @"window": [sw valueForKey:@"windowId"] ?: @"" };
+            }
+        }
+    }
+    *err = @"no Dia tab holds that Chromium tab";
+    return nil;
+}
+
 // Test-lab: the window's WindowTabUtilities (928 bytes, malloc'ed: free it), through the DynamicDependency
 // accessor of the WindowBrowserContextController at index, with its DynamicDependencyProvider.
 static uint8_t *DPLabWindowTabUtils(NSNumber *index, NSString **err) {
@@ -3289,6 +3338,14 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     // Test-lab: the content panes of a tab from TabQueryUtilities._tab: id, tabSessionID, title. It reads
     // only typed fields, never probes words as objects. {"ctl", "tab"}
+    // The Dia tab id and content pane id for a Chromium tab id: {"chromeTabId"}. Read-only; works outside the lab.
+    if ([cmd isEqualToString:@"diatab"]) {
+        if (!DPIsDia163()) return reply(nil, @"diatab needs Dia 1.63");
+        if (![req[@"chromeTabId"] isKindOfClass:NSNumber.class]) return reply(nil, @"chromeTabId is required");
+        NSString *err = nil;
+        NSDictionary *r = DPDiaTabForSession([req[@"chromeTabId"] unsignedLongLongValue], &err);
+        return reply(r, r ? nil : err);
+    }
     if ([cmd isEqualToString:@"tabpanes"]) {
         if (!DPIsLab()) return reply(nil, @"tabpanes works only in the lab Dia");
         if (!DPIsDia163()) return reply(nil, @"tabpanes needs Dia 1.63");

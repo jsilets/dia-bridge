@@ -259,9 +259,14 @@ function startFakeHost() {
           const req = JSON.parse(line);
           hostCalls.push(req);
           if (req.cmd === "pagecursor") cdpLog.push({ method: `host:pagecursor:${req.action}`, params: req });  // its order among the page input
-          // Dia's scripting model: every tab with Dia's own id. The fake names a tab DIA-<Chromium id>.
-          const res = req.cmd === "spacetabs" ? [{ space: "Work", tabs: tabs.map(t => ({ id: `DIA-${t.id}`, url: t.url, ...(req.titles ? { title: t.title } : {}) })) }]
-            : req.cmd === "tabstate" ? { tabID: req.tab, state: "contentID: 0000AAAA-0000-0000-0000-00000000000A" }
+          // Dia's own ids: the fake names a tab DIA-<Chromium id> and its content pane PANE-<Chromium id>.
+          // diatab finds them by the pane's tabSessionID, which is the Chromium tab id.
+          if (req.cmd === "diatab" && !tabs.some(t => t.id === req.chromeTabId)) { s.write(JSON.stringify({ id: req.id, ok: false, err: "no Dia tab holds that Chromium tab" }) + "\n"); continue; }
+          if (req.cmd === "nest") {  // Dia's "New Group with Tab": the tab gets a new group inside its old one
+            const t = tabs.find(t => `id:DIA-${t.id}` === req.tab);
+            if (t) { const g = nextGroup++; groups.set(g, { id: g, title: "", color: "grey" }); t.groupId = g; }
+          }
+          const res = req.cmd === "diatab" ? { tab: `DIA-${req.chromeTabId}`, pane: `PANE-${req.chromeTabId}`, window: "WIN-A" }
             : req.cmd === "pagecursor" ? { shown: 1, flight: req.action === "hide" ? 0 : 0.05 } : { ok: true };
           s.write(JSON.stringify({ id: req.id, ok: true, res }) + "\n");
         }
@@ -280,7 +285,8 @@ test("the row signals are kept, and the done check of an agent's own tab ends wi
     await Bun.sleep(100);
     const acting = statusCalls().at(-1);
     expect(acting).toMatchObject({ keep: true, endWithGroup: false, set: { cursor: true, doneStickerCount: 0, isAgentUnread: false } });
-    expect(acting.tab).toBe(`DIA-${tabId}`);  // found by its URL, the only tab with it
+    expect(acting.tab).toBe(`DIA-${tabId}`);  // found by the content pane's tabSessionID
+    expect(acting.content).toBe(`PANE-${tabId}`);
 
     hostCalls.length = 0;
     await callTool("finish", { tabId }, "claude-code");
@@ -341,6 +347,48 @@ test("two tabs with the same URL and title still get the right row", async () =>
     await callTool("navigate", { tabId: b.tabId, url: "https://twin.test/" }, "claude-code");
     await Bun.sleep(100);
     expect(statusCalls().at(-1)!.tab).toBe(`DIA-${b.tabId}`);
-    expect(tabs.find(t => t.id === b.tabId)!.title).toBe("Twin");  // the short unique title is gone again
+    await callTool("navigate", { tabId: a.tabId, url: "https://twin.test/" }, "claude-code");
+    await Bun.sleep(100);
+    expect(statusCalls().at(-1)!.tab).toBe(`DIA-${a.tabId}`);
+    // The lookup never asks for titles and never changes the page title.
+    expect([...new Set(hostCalls.filter(c => c.cmd === "diatab").map(c => c.chromeTabId))].sort()).toEqual([a.tabId, b.tabId].sort());
+    expect(hostCalls.some(c => c.cmd === "spacetabs" || c.cmd === "tabstate")).toBe(false);
+    expect(cdpLog.some(c => c.method === "Runtime.evaluate" && String(c.params?.expression).includes("document.title"))).toBe(false);
+  } finally { host.stop(true); }
+});
+
+test("row commands name the tab by its Dia id, never by its title", async () => {
+  const host = startFakeHost();
+  try {
+    hostCalls.length = 0;
+    // A user's tab in the user's group: work_on_tab nests an agent group (nest), sets its icon (icon), and finish separates it (run).
+    const user: Tab = { id: nextTab++, title: "Same title", url: "https://same.test/", groupId: 7, index: tabs.length, windowId: 9, active: false, status: "complete" };
+    tabs.push(user);
+    groups.set(7, { id: 7, title: "My project", color: "purple" });
+    const w = await callTool("work_on_tab", { tabId: user.id }, "claude-code");
+    expect(w.mode).toBe("nested");
+    await callTool("finish", { tabId: user.id }, "claude-code");
+    const opened = await callTool("tab_open", { url: "https://same.test/" }, "claude-code");
+    tabs.find(t => t.id === opened.tabId)!.title = "Same title";
+    await Bun.sleep(600);  // the group icon of a new agent group follows 400 ms later
+    await callTool("sidebar_menu", { kind: "tab", tabId: opened.tabId }, "claude-code");
+    await callTool("group_icon", { tabId: opened.tabId }, "claude-code");
+    await callTool("group_icon_names", { tabId: opened.tabId }, "claude-code");
+    const rowCmds = hostCalls.filter(c => ["nest", "run", "items", "icon", "iconnames"].includes(c.cmd));
+    expect(new Set(rowCmds.map(c => c.cmd))).toEqual(new Set(["nest", "run", "items", "icon", "iconnames"]));
+    expect(rowCmds.find(c => c.cmd === "nest").tab).toBe(`id:DIA-${user.id}`);
+    expect(rowCmds.find(c => c.cmd === "run")).toMatchObject({ tab: `id:DIA-${user.id}`, item: "Separate Tabs" });
+    // Every call that names a tab uses a Dia tab id: no title anywhere.
+    for (const c of hostCalls.filter(c => "tab" in c)) {
+      expect(String(c.tab)).toMatch(/^(id:)?DIA-\d+$/);
+      expect(String(c.tab)).not.toContain("Same title");
+    }
+  } finally { host.stop(true); }
+});
+
+test("a row command refuses when Dia has no tab for the Chromium tab", async () => {
+  const host = startFakeHost();
+  try {
+    await expect(callTool("group_icon", { tabId: 999999 }, "claude-code")).rejects.toThrow("Dia has no tab for tab 999999");
   } finally { host.stop(true); }
 });

@@ -76,7 +76,7 @@ bun server/cli.ts click --tabId 123 --ref e5
 | `work_on_tab`, `finish` | Mark one of your tabs as in use, then put it back where it was. In your group, the agent makes a nested group. It never edits your group. |
 | `navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `read_text`, `evaluate`, `wait_for`, `screenshot` | Read and use a page by element refs (`e5`), in a background tab. |
 | `handoff`, `handoff_wait` | Ask you to do a step only you can do (CAPTCHA, 2FA). |
-| `sidebar`, `sidebar_menu`, `group_icon`, `group_icon_names` | Sidebar control through AgentHost. `group_icon_names` lists the icon names that `group_icon` accepts. |
+| `sidebar`, `sidebar_menu`, `group_icon`, `group_icon_names` | Sidebar control through AgentHost, for a tab given by `tabId`. `group_icon_names` lists the icon names that `group_icon` accepts. |
 
 The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. If the repo sits under `~/Documents`, macOS can ask once for Documents access for `bun`.
 
@@ -176,6 +176,8 @@ bun test
 - Setting a sleeping tab's `URL` from a script does nothing. `execute` needs the `--enable-applescript-javascript` launch flag.
 - Dia has 2 Chromium profiles here: GridLink, and Personal. The GrapeFruit and ThrillEats spaces use the Personal profile. The extension runs in both profiles.
 - Each Dia window keeps its own tab list per space. A cross-window `move` fails with "Dia couldn't move the tab to the requested profile".
+- A Chromium tab id links to Dia's tab id exactly. Each content pane of a Dia tab has a `tabSessionID`, and it equals the extension's `chrome.tabs` id. Measured in lab2 on 4 of 4 tabs: 2 in the shown space, 1 woken in a hidden space, and 1 new in a hidden space. The pane id also equals the `contentID` that `tabstate` reports.
+- The core command `diatab {chromeTabId}` uses that link. It asks every controller of every window for each tab that the scripting model lists, drawn or not, with `TabQueryUtilities._tab`. It reads typed fields only and destroys each `TabModel` copy. It works outside the lab, with the Dia 1.63 guard. The bridge finds rows only this way: no URL match and no title. A row command (`nest`, `run`, `items`, `icon`, `iconnames`) gets `id:<Dia tab id>`. When `diatab` finds no tab, the bridge refuses.
 - A wake by a short space switch in your window does not pass. Measured: it showed the other space for about 300 ms and brought Dia to the front, also with screen updates disabled.
 
 How `open_in_space` works:
