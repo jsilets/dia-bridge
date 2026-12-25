@@ -499,10 +499,12 @@ async function openInSpace(ctx: Ctx, a: any) {
     diaTabIds.set(r.tabId, r.diaTabId);
     const tab = await getTab(ctx, r.tabId);
     await call(ctx, "tabs.update", r.tabId, { autoDiscardable: false });
-    const g = await agentGroupFor(ctx, r.tabId, tab.windowId);
-    state.work.set(r.tabId, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
+    // No Chrome group here. Dia keeps Chrome groups in the space that the user sees, so tabs.group moves
+    // the tab out of its hidden space (measured on Dia 1.63: into the shown space, or into the agent window).
+    // The row line marks the tab as the agent's.
+    state.work.set(r.tabId, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: -1, space: a.space });
     const done = await waitLoaded(ctx, r.tabId);
-    return { tabId: r.tabId, diaTabId: r.diaTabId, space: a.space, where: "new tab in the agent's group", url: done.url };
+    return { tabId: r.tabId, diaTabId: r.diaTabId, space: a.space, where: "new tab at the end of the space", url: done.url };
   }
   // The space the user sees: a plain new tab in that window, in the agent's group.
   const tab = await call(ctx, "tabs.create", { windowId: (await hostCall("shownwindow", { window: space.window })).chromeWindowId, url: a.url, active: false });

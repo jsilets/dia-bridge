@@ -498,16 +498,17 @@ test("open_in_space wakes a sleeping tab of a hidden space in place, with no ext
   } finally { host.stop(true); }
 });
 
-test("open_in_space with space and url makes a background tab in a hidden space, in the agent's group", async () => {
+test("open_in_space with space and url makes a background tab in a hidden space and leaves it out of any group", async () => {
   const store = fakeStore();
   const host = startFakeHost(store.handler);
   try {
     hostCalls.length = 0;
     const r = await callTool("open_in_space", { space: "Second", url: "https://new.test/" }, "claude-code");
-    expect(r).toMatchObject({ space: "Second", where: "new tab in the agent's group", url: "https://new.test/", diaTabId: "CARRIER-1" });
+    expect(r).toMatchObject({ space: "Second", where: "new tab at the end of the space", url: "https://new.test/", diaTabId: "CARRIER-1" });
     const t = tabs.find(t => t.id === r.tabId)!;
     expect(t.windowId).toBe(12);
-    expect(groups.get(t.groupId)).toMatchObject({ title: "Claude", color: "orange" });
+    // A Chrome group would move the tab out of its hidden space in Dia.
+    expect(t.groupId).toBe(-1);
     expect(t.autoDiscardable).toBe(false);
     // Dia's own tab, after the user's tabs of Second; no carrier move and no space switch.
     expect(store.second.map(x => x.id)).toEqual(["SLEEP-1", "CARRIER-1"]);
