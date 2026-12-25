@@ -25,7 +25,7 @@ export const state = {
   taken: new Map<number, { agent: string; how: "took over" | "stopped"; at: number }>(), // tabs the user took back in the toolbar list
 };
 // space: for a tab in the hidden agent window, the space it belongs to, so "Take over" can move it there.
-type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened" | "hidden"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string; space?: string };
+type WorkRecord = { agent: string; mode: "nested" | "wrapped" | "opened" | "hidden" | "inspace"; originalGroup: number; index: number; windowId: number; agentGroup: number; icon?: string; space?: string };
 
 export function agentLabel(agent: string): string {
   const a = agent.toLowerCase();
@@ -395,6 +395,7 @@ async function finishWork(ctx: Ctx, tabId: number, closeOpened: boolean, mark: "
     if (closeOpened) { await call(ctx, "tabs.remove", tabId).catch(() => {}); return { tabId, restored: "closed the tab the agent opened" }; }
     return { tabId, restored: "left the agent's tab open in its group" };
   }
+  if (rec.mode === "inspace") return { tabId, restored: "nothing moved: the tab stayed in its space" };
   if (rec.mode === "nested") {
     let how = "api";
     if (await hostAvailable()) {
@@ -480,6 +481,12 @@ async function openInSpace(ctx: Ctx, a: any) {
     if (!diaTab) throw new Error(`no Dia tab with id ${a.diaTabId} (get ids from space_tabs)`);
     const r = await wakeNative(ctx, space, diaTab);
     diaTabIds.set(r.tabId, diaTab.id);
+    // The user's tab in a space the user does not see stays out of any Chrome group: Dia keeps groups in the
+    // shown space, so a group moves the tab out of its space (measured on Dia 1.63). The row line marks it.
+    if (!space.shown && !state.work.has(r.tabId)) {
+      const tab = await getTab(ctx, r.tabId);
+      state.work.set(r.tabId, { agent: ctx.agent, mode: "inspace", originalGroup: tab.groupId, index: tab.index, windowId: tab.windowId, agentGroup: -1, space: space.space });
+    }
     const done = await waitLoaded(ctx, r.tabId);
     return { tabId: r.tabId, space: space.space, where: r.woke ? "your tab, loaded in place" : "your tab, already loaded", url: done.url };
   }
