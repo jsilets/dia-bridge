@@ -1,9 +1,9 @@
 #!/usr/bin/python3
 # atabs: the Chromium tabs of the lab2 test urls (?a...), from every extension index: (id, windowId, status, url).
-import json, subprocess
+import json, subprocess, os
 out = []
 for i in range(2):
-    r = subprocess.run(['/Users/josh/DiaLab2/bin/cli', 'debug_call_on', '--index', str(i), '--path', 'tabs.query', '--args', '[{}]'], capture_output=True, text=True).stdout
+    r = subprocess.run([os.path.expanduser('~/DiaLab2/bin/cli'), 'debug_call_on', '--index', str(i), '--path', 'tabs.query', '--args', '[{}]'], capture_output=True, text=True).stdout
     try: out += [(t['id'], t['windowId'], t['status'], t['url']) for t in json.loads(r) if '?a' in t['url']]
     except Exception: pass
 print(sorted(out))
