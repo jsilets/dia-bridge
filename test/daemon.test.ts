@@ -180,6 +180,15 @@ test("a sign-in page marks the tab as needing the user, and it clears when the p
   expect((await callTool("status")).lines[tabId].needsYou).toBe(false);
 });
 
+test("tab_open on a sign-in page marks the tab as needing the user at once", async () => {
+  pageAsks = "a password";
+  try {
+    const r = await callTool("tab_open", { url: "https://app.test/login" }, "claude-code");
+    expect(r.needsUser).toContain("The page asks for a password");
+    expect((await callTool("status")).lines[r.tabId]).toEqual({ agent: "Claude", line: "Needs your password", needsYou: true });
+  } finally { pageAsks = ""; }
+});
+
 test("an unknown ref tells the agent to snapshot again", async () => {
   await expect(callTool("click", { tabId: 2, ref: "e99" })).rejects.toThrow("Run snapshot again");
 });

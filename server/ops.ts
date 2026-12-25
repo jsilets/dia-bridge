@@ -511,7 +511,8 @@ async function openInSpace(ctx: Ctx, a: any) {
     // The row line marks the tab as the agent's.
     state.work.set(r.tabId, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: -1, space: a.space });
     const done = await waitLoaded(ctx, r.tabId);
-    return { tabId: r.tabId, diaTabId: r.diaTabId, space: a.space, where: "new tab at the end of the space", url: done.url };
+    const needsUser = await checkNeeds(ctx, r.tabId);
+    return { tabId: r.tabId, diaTabId: r.diaTabId, space: a.space, where: "new tab at the end of the space", url: done.url, ...(needsUser ? { needsUser } : {}) };
   }
   // The space the user sees: a plain new tab in that window, in the agent's group.
   const tab = await call(ctx, "tabs.create", { windowId: (await hostCall("shownwindow", { window: space.window })).chromeWindowId, url: a.url, active: false });
@@ -519,7 +520,8 @@ async function openInSpace(ctx: Ctx, a: any) {
   const g = await agentGroupFor(ctx, tab.id, tab.windowId);
   state.work.set(tab.id, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
   const done = await waitLoaded(ctx, tab.id);
-  return { tabId: tab.id, space: a.space, where: "new tab in the agent's group", url: done.url };
+  const needsUser = await checkNeeds(ctx, tab.id);
+  return { tabId: tab.id, space: a.space, where: "new tab in the agent's group", url: done.url, ...(needsUser ? { needsUser } : {}) };
 }
 
 // ---------- the toolbar list: the user takes a tab back ----------
@@ -638,7 +640,8 @@ export const TOOLS: Tool[] = [
       const g = await agentGroupFor(ctx, tab.id, tab.windowId);
       state.work.set(tab.id, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: g });
       const done = await waitLoaded(ctx, tab.id);
-      return { tabId: tab.id, title: done.title, url: done.url, groupId: g };
+      const needsUser = await checkNeeds(ctx, tab.id);
+      return { tabId: tab.id, title: done.title, url: done.url, groupId: g, ...(needsUser ? { needsUser } : {}) };
     } },
   { name: "space_tabs", description: "List the tabs of every Dia space (also spaces the user is not looking at) by Dia tab id and url. Titles only with titles=true, because they are the user's data.",
     input: { space: str("Only this space, such as GridLink"), query: str("Only tabs whose url or title contains this text"), titles: bool("Include titles") },
