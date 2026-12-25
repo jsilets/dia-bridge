@@ -76,8 +76,13 @@ async function refresh() {
   document.getElementById('state').textContent = inUse ? 'In use' : 'Standby';
   document.getElementById('icon').src = inUse ? 'icons/inuse-32.png' : 'icons/standby-32.png';
   document.getElementById('empty').hidden = inUse || !r?.ok;
+  // Redraw only when something changed. A redraw replaces the buttons, and a click on a replaced button is lost.
+  const drawn = JSON.stringify([tabs, busy, [...errors]]);
+  if (drawn === lastDrawn) return;
+  lastDrawn = drawn;
   list.replaceChildren(...tabs.map(row));
 }
+let lastDrawn = '';
 
 refresh();
 setInterval(() => { if (busy === null) refresh(); }, 1000);

@@ -1923,6 +1923,21 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     NSString *cmd = req[@"cmd"], *tab = [req[@"tab"] isKindOfClass:NSString.class] ? req[@"tab"] : nil;
     // Draws a Dia window into a PNG in-process: what the window shows, with nothing raised or moved.
     // Optional rect {x,y,w,h} in window points, from the top left.
+    // The real pixels of one of Dia's own windows, as the window server shows them: web content and
+    // Core Animation layers included. An app may capture its own windows without screen-recording permission.
+    // {"windowNumber", "path"}. CGWindowListCreateImage is gone from the macOS 15 SDK, so it comes from dlsym.
+    if ([cmd isEqualToString:@"winshot"]) {
+        typedef CGImageRef (*ShotFn)(CGRect, uint32_t, uint32_t, uint32_t);
+        ShotFn shot = (ShotFn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+        NSWindow *w = [NSApp windowWithWindowNumber:[req[@"windowNumber"] integerValue]];
+        if (!shot || !w || !req[@"path"]) return reply(nil, @"no capture function, window or path");
+        CGImageRef im = shot(CGRectNull, 1 << 3 /* IncludingWindow */, (uint32_t)w.windowNumber, 1 | 8 /* IgnoreFraming, BestResolution */);
+        if (!im) return reply(nil, @"the window server gave no image");
+        NSData *png = [[[NSBitmapImageRep alloc] initWithCGImage:im] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        size_t iw = CGImageGetWidth(im), ih = CGImageGetHeight(im);
+        CGImageRelease(im);
+        return reply(@{ @"written": @([png writeToFile:req[@"path"] atomically:YES]), @"w": @(iw), @"h": @(ih) }, nil);
+    }
     if ([cmd isEqualToString:@"render"]) {
         NSWindow *win = nil;
         // {"agent": true}: the hidden agent window. It draws its toolbar like a user window, so this
