@@ -567,7 +567,7 @@ test("Take over moves a hidden agent window tab into its space with the live pag
       store.second.find(t => t.id === req.tab)!.panes.unshift({ pane: "AGENT-PANE", tabSessionID: tabs.find(t => t.windowId === 13)!.id });
       return { moved: true };
     }
-    if (req.cmd === "wtutab") return { called: req.at };
+    if (req.cmd === "wtutab") return { called: req.fn };
     return store.handler(req);
   });
   try {
@@ -579,7 +579,7 @@ test("Take over moves a hidden agent window tab into its space with the live pag
     expect(made).toMatchObject({ window: "WIN-A", space: "Second", url: "about:blank", index: 1 });
     expect(hostCalls.find(c => c.cmd === "movecontent")).toMatchObject({ pane: "AGENT-PANE", tab: "CARRIER-1" });
     expect(hostCalls.find(c => c.cmd === "closepanes")).toMatchObject({ panes: ["PANE-1"] });
-    expect(hostCalls.find(c => c.cmd === "wtutab")).toMatchObject({ window: "WIN-AGENT", tab: "AGENT-TAB", at: 256 });
+    expect(hostCalls.find(c => c.cmd === "wtutab")).toMatchObject({ window: "WIN-AGENT", tab: "AGENT-TAB", fn: "_dismissTab" });
     const steps = hostCalls.map(c => c.cmd).filter(c => ["bgtab", "movecontent", "closepanes", "flushtabs", "wtutab", "showtab"].includes(c));
     expect(steps).toEqual(["bgtab", "movecontent", "closepanes", "flushtabs", "wtutab", "showtab"]);
     expect(hostCalls.find(c => c.cmd === "showtab")).toMatchObject({ tab: "CARRIER-1" });
