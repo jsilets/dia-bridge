@@ -1530,18 +1530,16 @@ static NSMutableDictionary<NSString *, NSDictionary *> *DPPageCursors;  // Dia t
 static NSTimer *DPPageCursorTimer;
 static double DPPageCursorIdle = 8;  // seconds without a call, then the cursor goes away
 
-// The cursor view holds one container layer of our own (AppKit owns the view's backing layer and its
-// geometryFlipped flag); the container is flipped so that y counts from the top, like the page.
+// The cursor view holds one container layer of our own (AppKit owns the view's backing layer).
+// The view is flipped, so AppKit already makes y count from the top, like the page: the container and the
+// image need no flip of their own (measured on the window server's pixels with winshot; render showed it wrong).
 static CALayer *DPHandLayer(NSView *cv) { return [cv.layer.sublayers.firstObject sublayers].firstObject; }
-// A CGImage at 2x, stored upside down: the container is flipped, and a flipped superlayer also flips
-// the contents of its sublayers, so the hand then draws upright. renderInContext: draws a CGImage
-// (an NSImage layer-contents object it may not).
+// A CGImage at 2x, upright. renderInContext: draws a CGImage (an NSImage layer-contents object it may not).
 static id DPHandContents(NSImage *img) {
     if (!img) return nil;
     size_t w = (size_t)(img.size.width * 2), h = (size_t)(img.size.height * 2);
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef g = CGBitmapContextCreate(NULL, w, h, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-    CGContextTranslateCTM(g, 0, h); CGContextScaleCTM(g, 1, -1);
     NSRect r = NSMakeRect(0, 0, w, h);
     CGContextDrawImage(g, r, [img CGImageForProposedRect:&r context:nil hints:nil]);
     CGImageRef out = CGBitmapContextCreateImage(g);
@@ -1587,7 +1585,7 @@ static double DPPageCursorShow(NSString *tabID, NSDictionary *want, BOOL animate
         cv.wantsLayer = YES;
         cv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         CALayer *box = [CALayer layer];
-        box.frame = cv.layer.bounds; box.geometryFlipped = YES;
+        box.frame = cv.layer.bounds;
         box.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         [cv.layer addSublayer:box];
         CALayer *hand = [CALayer layer];
