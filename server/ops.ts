@@ -426,7 +426,7 @@ async function agentWindowFor(space: string): Promise<number> {
   return r.chromeWindowId;
 }
 
-// ---------- Dia's own tab store (core commands, Dia 1.63) ----------
+// ---------- Dia's own tab store (core commands; "capabilities" says which work in this Dia) ----------
 // The core calls Dia's tab store for the window and the profile that hold a known tab ("forTab"),
 // so it never needs to show the space. A new tab goes in as Dia's own "open in background" tab.
 type Panes = { pane: string; tabSessionID: number | null }[];
@@ -544,13 +544,13 @@ async function moveToSpace(ctx: Ctx, tabId: number, spaceName: string): Promise<
   const made: any = await hostCall("bgtab", { window: space.window, forTab, space: spaceName, url: "about:blank", index: space.tabs.length });
   const moved: any = await hostCall("movecontent", { window: space.window, forTab, pane: from.pane, tab: made.tab, index: 0 });
   if (!moved.moved) {
-    await hostCall("wtutab", { window: space.window, forTab, at: 256, tab: made.tab }).catch(() => {});
+    await hostCall("wtutab", { window: space.window, forTab, fn: "_dismissTab", tab: made.tab }).catch(() => {});
     throw new Error("Dia did not move the page into the space");
   }
   await hostCall("closepanes", { window: space.window, forTab, panes: [made.pane], behavior: 0, source: 4 }).catch(() => {});
   await hostCall("flushtabs", { window: space.window, forTab }).catch(() => {});
   // The empty tab left in the agent window closes. The user never sees that window.
-  await hostCall("wtutab", { window: from.window, forTab: from.tab, at: 256, tab: from.tab }).catch(() => {});
+  await hostCall("wtutab", { window: from.window, forTab: from.tab, fn: "_dismissTab", tab: from.tab }).catch(() => {});
   diaTabIds.set(tabId, made.tab);
   contentIds.set(tabId, from.pane);
   return made.tab;
@@ -602,6 +602,7 @@ export const TOOLS: Tool[] = [
   { name: "status", description: "Show whether Dia's extension and the AgentHost tweak are connected, and whether the user stopped agents.",
     input: {}, async run(ctx) {
       return { extension: ctx.ext.connected() ? ctx.ext.info() : "not connected", profiles: ctx.ext.connected() ? await ctx.ext.call("connections", null) : [], agentHost: await hostAvailable(),
+        core: await hostCall("capabilities", {}).catch((e: any) => ({ error: String(e?.message ?? e) })),
         stopped: state.stopped ? new Date(state.stopped.at).toISOString() : false, working: [...state.work.keys()],
         lines: Object.fromEntries([...state.lines].map(([id, l]) => [id, { agent: agentLabel(l.agent), line: l.text, needsYou: state.needs.has(id) }])) };
     } },

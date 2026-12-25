@@ -186,7 +186,7 @@ bun test
 - Dia has 2 Chromium profiles here: GridLink, and Personal. The GrapeFruit and ThrillEats spaces use the Personal profile. The extension runs in both profiles.
 - Each Dia window keeps its own tab list per space. A cross-window `move` fails with "Dia couldn't move the tab to the requested profile".
 - A Chromium tab id links to Dia's tab id exactly. Each content pane of a Dia tab has a `tabSessionID`, and it equals the extension's `chrome.tabs` id. Measured in lab2 on 4 of 4 tabs: 2 in the shown space, 1 woken in a hidden space, and 1 new in a hidden space. The pane id also equals the `contentID` that `tabstate` reports.
-- The core command `diatab {chromeTabId}` uses that link. It asks every controller of every window for each tab that the scripting model lists, drawn or not, with `TabQueryUtilities._tab`. It reads typed fields only and destroys each `TabModel` copy. It works outside the lab, with the Dia 1.63 guard. The bridge finds rows only this way: no URL match and no title. A row command (`nest`, `run`, `items`, `icon`, `iconnames`) gets `id:<Dia tab id>`. When `diatab` finds no tab, the bridge refuses.
+- The core command `diatab {chromeTabId}` uses that link. It asks every controller of every window for each tab that the scripting model lists, drawn or not, with `TabQueryUtilities._tab`. It reads typed fields only and destroys each `TabModel` copy. It works outside the lab when the `findtab` probe passes (see [Dia updates](#dia-updates)). The bridge finds rows only this way: no URL match and no title. A row command (`nest`, `run`, `items`, `icon`, `iconnames`) gets `id:<Dia tab id>`. When `diatab` finds no tab, the bridge refuses.
 - A wake by a short space switch in your window does not pass. Measured: it showed the other space for about 300 ms and brought Dia to the front, also with screen updates disabled.
 
 How `open_in_space` works:
@@ -292,7 +292,26 @@ Persistence after a lab relaunch: the tabs survive in Dia's tab store.
 - `moveitems` (`TabStoreUtilities._moveItems`, offset 96) moves those tabs into the space of the new window. The render shows them with no extra row.
 - The live page of a woken tab does not survive a relaunch. The tab keeps its stored title and sleeps, as Dia's own tabs do.
 
-The tab-store lab commands refuse any Dia version but 1.63 (`DPIsDia163`).
+## Dia updates
+
+Dia updates often, and the core uses Dia's private Swift types. The core does not check the Dia version, and it has no fixed offsets. It probes each feature at first use instead.
+
+- Each feature names the fields it needs by owner type, field name and exact Swift type. An example is `W._dismissTab` with type `@Swift.MainActor @Sendable (ARCFoundationBase.Identifier<TabModels.TabModel>) -> ()`.
+- The core finds each field in Swift's reflection metadata, checks the type, and keeps the offset. A field that moves in a Dia update is found at its new offset.
+- Some values the core builds or reads by hand, such as an enum tag or the `InsertionLocation` of a new tab. For those, the core also compares a hash of the type's layout with the hash it was tested on (`DPLayoutFingerprints` in `core/Core.m`).
+- A feature with any miss turns off alone. Its command fails with an error that names the miss. The other features keep working.
+
+To see the state, ask the core or the MCP `status` tool:
+
+```sh
+printf '{"cmd":"capabilities"}\n' | nc -U -w 5 ~/Library/Application\ Support/dia-bridge/host.sock
+```
+
+When a Dia update turns a feature off:
+
+1. Run `{"cmd":"capabilities","layouts":true}` for the new hashes, and `{"cmd":"capabilities","layout":"<key>"}` for the text that a hash covers.
+2. Compare the text with the old Dia to see what changed. Fix the code if a field or case that the core writes moved.
+3. Test the feature in the lab Dia. Then record the new hash in `DPLayoutFingerprints`.
 
 ## Install the tweak
 

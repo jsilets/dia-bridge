@@ -12,9 +12,8 @@
 // A lab copy of Dia: bundle id company.thebrowser.dia.lab or .lab2 (a second, separate lab).
 static BOOL DPIsLab(void) { NSString *b = NSBundle.mainBundle.bundleIdentifier; return [b hasSuffix:@".lab"] || [b hasSuffix:@".lab2"]; }
 // The tab-store commands use Dia 1.63 layouts (closure offsets, struct sizes, enum tags). They refuse other versions.
-static BOOL DPIsDia163(void) { NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"]; return [v isEqualToString:@"1.63"] || [v hasPrefix:@"1.63."]; }
 
-static NSString *const DPCoreVersionString = @"0.8.0";
+static NSString *const DPCoreVersionString = @"0.9.0";
 
 typedef void (^DPReplyBlock)(id res, NSString *err);
 
@@ -1659,9 +1658,9 @@ static NSString *DPTypeName(const void *meta) {
 // The metadata of a stored field's type, for a struct (generic arguments, if any, follow the descriptor pointer).
 static const void *DPFieldTypeMeta(const void *meta, NSString *field) {
     if (!meta) return NULL;
-    // A struct (kind 0x200) has its descriptor at word 1; a Swift class (kind is an isa pointer) at byte 0x40.
+    // A struct (kind 0x200) or enum (0x201) has its descriptor at word 1; a Swift class (kind is an isa pointer) at byte 0x40.
     BOOL isClass = *(uintptr_t *)meta > 0x7FF;
-    if (!isClass && *(uintptr_t *)meta != 0x200) return NULL;
+    if (!isClass && *(uintptr_t *)meta != 0x200 && *(uintptr_t *)meta != 0x201) return NULL;  // a struct, or an enum (a case gives its payload type)
     const uint8_t *desc = isClass ? *(const uint8_t **)((const uint8_t *)meta + 0x40) : ((const uint8_t **)meta)[1], *fd = desc ? DPRel(desc + 16) : NULL;
     if (!fd) return NULL;
     uint16_t recSize = *(const uint16_t *)(fd + 10); uint32_t nrec = *(const uint32_t *)(fd + 12);
@@ -1704,6 +1703,205 @@ static NSDictionary *DPTypeInfo(const void *meta) {
     return out;
 }
 
+// ---------- Layout probes ----------
+// Dia is closed source and updates often, so its private Swift fields move between releases. The core
+// never trusts a fixed offset or a version number. Each feature names the fields it needs by owner type,
+// field name and exact Swift type. The core finds each field in Swift's reflection metadata, checks its
+// type, and caches the offset. Where the core builds or decodes a value by hand (an enum tag, a nested
+// struct), it also needs that type's layout to match the layout it was tested on (DPLayoutFingerprints).
+// A feature with any miss turns off alone, with an error that names the miss. "capabilities" lists all.
+#define DPMA @"@Swift.MainActor @Sendable "
+static const void *DPOwnerMeta(NSString *owner) {
+    const void *ctl = DPSwiftMetadata("20WindowBrowserContext06WindowbC10ControllerC");
+    if ([owner isEqualToString:@"Q"]) return DPFieldTypeMeta(ctl, @"tabQueryUtilities");
+    if ([owner isEqualToString:@"S"]) return DPFieldTypeMeta(ctl, @"tabStoreUtilities");
+    NSString *m = @{ @"W": @"18WindowTabUtilitiesAAV", @"T": @"9TabModels0A5ModelV", @"P": @"9TabModels19TabContentPaneModelV",
+                     @"O": @"18WindowTabUtilities18TabCreationOptionsV",
+                     @"C": @"18WindowTabUtilities18TabCreationOptionsV22ContentCreationOptionsV",
+                     @"U": @"18WindowTabUtilities18TabCreationOptionsV22ContentCreationOptionsV18InitializationTypeO27URLInitializationParametersV" }[owner];
+    return m ? DPSwiftMetadata(m.UTF8String) : NULL;
+}
+// Owner.field -> the exact Swift type the core's code was written for.
+static NSDictionary<NSString *, NSString *> *DPFieldSpecs(void) {
+    NSString *tabID = @"ARCFoundationBase.Identifier<TabModels.TabModel>", *done = @"Swift.Optional<@Swift.MainActor @Sendable (Swift.Optional<WindowTabUtilities.CloseContentResult>) -> ()>";
+    return @{
+        @"Q._tab": [NSString stringWithFormat:@"%@(%@) -> Swift.Optional<TabModels.TabModel>", DPMA, tabID],
+        @"Q._windowItemIDsAcrossSpaces": DPMA @"(ADKModels.WindowID) -> OrderedCollections.OrderedSet<TabModels.TabItem.ID>",
+        @"Q._softDeletedWindowIDs": DPMA @"() -> Swift.Array<ADKModels.WindowID>",
+        @"S._createTab": DPMA @"(TabModels.TabModel, TabModels.TabStoreUtilities.InsertionLocation) -> ()",
+        @"S._moveItems": DPMA @"(OrderedCollections.OrderedSet<TabModels.TabItem.ID>, TabModels.TabStoreUtilities.InsertionLocation, TabModels.TabStoreUtilities.MoveIndexingStyle) -> Swift.Bool",
+        @"S._moveContent": [NSString stringWithFormat:@"%@(ContentPaneModels.ContentPaneID, %@, TabModels.InsertionPosition) -> Swift.Bool", DPMA, tabID],
+        @"S._restoreWindow": DPMA @"(ADKModels.WindowID) -> Swift.Bool",
+        @"S._processPendingMutationsSynchronously": DPMA @"() -> ()",
+        @"W._createTab": DPMA @"(WindowTabUtilities.TabCreationOptions) -> ()",
+        @"W._closeTabs": [NSString stringWithFormat:@"%@(OrderedCollections.OrderedSet<%@>, WindowTabUtilities.TabRemovalBehavior, Swift.Bool, Swift.Bool, Swift.String, Swift.Optional<WindowTabUtilities.ClosedTabFlightScope>, %@) -> ()", DPMA, tabID, done],
+        @"W._closeUncontainedTabContents": [NSString stringWithFormat:@"%@(OrderedCollections.OrderedSet<%@>, %@) -> ()", DPMA, tabID, done],
+        @"W._closeContentPanes": [NSString stringWithFormat:@"%@(OrderedCollections.OrderedSet<ContentPaneModels.ContentPaneID>, WindowTabUtilities.TabRemovalBehavior, Swift.Bool, Swift.Bool, Swift.String, AnalyticsClient.ContentPaneCloseSource, %@) -> ()", DPMA, done],
+        @"W._dismissTab": [NSString stringWithFormat:@"%@(%@) -> ()", DPMA, tabID],
+        @"W._selectTab": [NSString stringWithFormat:@"%@(%@) -> ()", DPMA, tabID],
+        @"W._revealTabInCompactGroup": [NSString stringWithFormat:@"%@(%@) -> ()", DPMA, tabID],
+        @"T.id": tabID,
+        @"T.contents": @"IdentifiedCollections.IdentifiedArray<ContentPaneModels.ContentPaneID, TabModels.TabContentPaneModel>",
+        @"P.id": @"ContentPaneModels.ContentPaneID",
+        @"P.tabSessionID": @"Swift.Optional<ADKModels.TabSessionID>",
+        @"O.tabID": [NSString stringWithFormat:@"Swift.Optional<%@>", tabID],
+        @"O.contents": @"Swift.Array<WindowTabUtilities.TabCreationOptions.ContentCreationOptions>",
+        @"O.selectionOptions": @"Swift.Optional<WindowTabUtilities.TabCreationOptions.TabCreationSelectionBehavior>",
+        @"O.location": @"Swift.Optional<TabModels.TabStoreUtilities.InsertionLocation>",
+        @"O.activateWindow": @"Swift.Bool", @"O.skipSidebarUpsellDialog": @"Swift.Bool", @"O.suppressBackgroundTabToast": @"Swift.Bool",
+        @"C.contentPaneID": @"Swift.Optional<ContentPaneModels.ContentPaneID>",
+        @"C.initializationType": @"WindowTabUtilities.TabCreationOptions.ContentCreationOptions.InitializationType",
+        @"C.startsMinimized": @"Swift.Bool",
+        @"U.url": @"Foundation.URL", @"U.downloadStatus": @"ContentPaneModels.DownloadStatus", @"U.forceAllowAutoplay": @"Swift.Bool",
+    };
+}
+// A type's layout as text: name, size, and (to a depth) its fields, an Optional's payload, or an enum's cases in order.
+static NSString *DPLayoutText(const void *meta, int depth) {
+    if (!meta) return @"nil";
+    uintptr_t kind = *(uintptr_t *)meta;
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%@/%zu", DPTypeName(meta), DPSwiftSize(meta)];
+    if (depth <= 0) return s;
+    if (kind == 0x200) {
+        NSDictionary *f = DPSwiftStructFields(meta);
+        for (NSString *k in [f.allKeys sortedArrayUsingSelector:@selector(compare:)]) [s appendFormat:@"{%@@%@:%@}", k, f[k][0], DPLayoutText(DPFieldTypeMeta(meta, k), depth - 1)];
+    } else if (kind == 0x202) [s appendFormat:@"?(%@)", DPLayoutText(((const void **)meta)[2], depth - 1)];
+    else if (kind == 0x201) {  // cases in order (payload cases first), with each payload layout
+        NSMutableArray *cs = [NSMutableArray array];
+        for (NSString *c in DPTypeInfo(meta)[@"cases"]) { const void *pm = DPFieldTypeMeta(meta, c); [cs addObject:pm ? [NSString stringWithFormat:@"%@:%@", c, DPLayoutText(pm, depth - 1)] : c]; }
+        [s appendFormat:@"[%@]", [cs componentsJoinedByString:@","]];
+    }
+    return s;
+}
+static NSString *DPLayoutHash(NSString *s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *p = s.UTF8String; *p; p++) h = (h ^ (uint8_t)*p) * 1099511628211ULL;
+    return [NSString stringWithFormat:@"%016llx", h];
+}
+// The metadata of a layout key: "Owner.field" (that field's type), "Owner" (the whole type), or a mangled name.
+static const void *DPLayoutMeta(NSString *key) {
+    NSArray *p = [key componentsSeparatedByString:@"."];
+    if (p.count == 2) return DPFieldTypeMeta(DPOwnerMeta(p[0]), p[1]);
+    return key.length == 1 ? DPOwnerMeta(key) : DPSwiftMetadata(key.UTF8String);
+}
+// The layouts the core was tested on, as hashes of DPLayoutText at depth 4. After a Dia update changes one,
+// test the features that use it in the lab Dia, then record the new hash from "capabilities".
+static NSDictionary<NSString *, NSString *> *DPLayoutFingerprints(void) {
+    return @{
+        // Recorded on Dia 1.63.0 (build 94068), 2026-12-25.
+        @"15AnalyticsClient22ContentPaneCloseSourceO": @"509a0fa864abb844",
+        @"18WindowTabUtilities18TabRemovalBehaviorO": @"a38a78d28078b1b5",
+        @"9TabModels17InsertionPositionO": @"13ad28129364f1ad",
+        @"C.initializationType": @"c8a7853591fdcbc3",
+        @"O.location": @"4f8592b615d36fd7",
+        @"O.selectionOptions": @"48e26bd4b826ee6f",
+        @"P": @"8edf3d62de1eb3d1",
+        @"P.tabSessionID": @"c64e0ddd719df71c",
+        @"T": @"5a99436c4e822dbc",
+        @"T.contents": @"9050416eb854e244",
+        @"T.id": @"1eafcafd53c52782",
+        @"U.downloadStatus": @"6172ccbcc672d4f9",
+    };
+}
+static NSMutableDictionary *DPProbeCache;  // key -> offset (NSNumber), YES for a layout match, or the miss (NSString)
+static id DPProbe(NSString *key) {
+    if (!DPProbeCache) DPProbeCache = [NSMutableDictionary dictionary];
+    if (DPProbeCache[key]) return DPProbeCache[key];
+    id r;
+    if ([key hasPrefix:@"#"]) {
+        NSString *k = [key substringFromIndex:1], *want = DPLayoutFingerprints()[k];
+        const void *m = DPLayoutMeta(k);
+        NSString *got = m ? DPLayoutHash(DPLayoutText(m, 4)) : nil;
+        r = !m ? [NSString stringWithFormat:@"%@: type not found", k] : ![got isEqualToString:want] ? [NSString stringWithFormat:@"%@: layout changed", k] : @YES;
+    } else {
+        NSArray *p = [key componentsSeparatedByString:@"."];
+        NSString *want = DPFieldSpecs()[key];
+        const void *meta = p.count == 2 ? DPOwnerMeta(p[0]) : NULL;
+        NSArray *f = meta ? DPSwiftStructFields(meta)[p[1]] : nil;
+        NSString *got = f ? DPTypeName(DPFieldTypeMeta(meta, p[1])) : nil;
+        r = !want ? [NSString stringWithFormat:@"%@: no spec", key] : !meta ? [NSString stringWithFormat:@"%@: type not found", p[0]]
+          : !f ? [NSString stringWithFormat:@"%@: field not found", key] : ![got isEqualToString:want] ? [NSString stringWithFormat:@"%@: type is now %@", key, got] : f[0];
+    }
+    DPProbeCache[key] = r;
+    return r;
+}
+// The offset of a probed field. Call it only after DPFeature said yes for a feature that lists the field.
+static long DPOff(NSString *key) { id r = DPProbe(key); return [r isKindOfClass:NSNumber.class] ? [r longValue] : -1; }
+// Each feature and the fields ("Owner.field") and layouts ("#key") it needs.
+static NSDictionary<NSString *, NSArray *> *DPFeatureSpecs(void) {
+    return @{
+        @"findtab": @[ @"Q._tab", @"T.id", @"T.contents", @"P.id", @"P.tabSessionID", @"#T.contents", @"#P.tabSessionID", @"#T.id" ],
+        @"bgtab": @[ @"+findtab", @"W._createTab", @"O.tabID", @"O.contents", @"O.selectionOptions", @"O.location", @"O.activateWindow", @"O.skipSidebarUpsellDialog",
+                     @"O.suppressBackgroundTabToast", @"C.contentPaneID", @"C.initializationType", @"C.startsMinimized", @"U.url", @"U.downloadStatus",
+                     @"U.forceAllowAutoplay", @"#O.location", @"#O.selectionOptions", @"#C.initializationType", @"#U.downloadStatus" ],
+        @"dismisstab": @[ @"+findtab", @"W._dismissTab" ],
+        @"closepanes": @[ @"+findtab", @"W._closeContentPanes", @"#18WindowTabUtilities18TabRemovalBehaviorO", @"#15AnalyticsClient22ContentPaneCloseSourceO" ],
+        @"movecontent": @[ @"+findtab", @"S._moveContent", @"W._closeTabs", @"#9TabModels17InsertionPositionO", @"#18WindowTabUtilities18TabRemovalBehaviorO" ],
+        @"flushtabs": @[ @"+findtab", @"S._processPendingMutationsSynchronously" ],
+        // Lab only: these build or read whole values by hand, so they need the whole layouts.
+        @"lab.createtab": @[ @"S._createTab", @"#T", @"#P" ],
+        @"lab.moveitems": @[ @"S._moveItems", @"#O.location" ],
+        @"lab.storewindows": @[ @"Q._softDeletedWindowIDs", @"Q._windowItemIDsAcrossSpaces", @"S._restoreWindow" ],
+        @"lab.closeuncontained": @[ @"W._closeUncontainedTabContents" ],
+        @"lab.selecttab": @[ @"W._selectTab", @"W._revealTabInCompactGroup" ],
+    };
+}
+static BOOL DPFeature(NSString *name, NSString **err);
+// YES when every field and layout of the feature probes clean; else NO, with the misses in *err.
+static BOOL DPFeature(NSString *name, NSString **err) {
+    NSMutableArray *miss = [NSMutableArray array];
+    for (NSString *k in DPFeatureSpecs()[name] ?: @[ @"no such feature" ]) {
+        if ([k hasPrefix:@"+"]) { NSString *e = nil; if (!DPFeature([k substringFromIndex:1], &e)) [miss addObject:[@"needs " stringByAppendingString:[k substringFromIndex:1]]]; continue; }
+        id r = DPProbe(k); if ([r isKindOfClass:NSString.class]) [miss addObject:r];
+    }
+    if (!miss.count) return YES;
+    if (err) *err = [NSString stringWithFormat:@"%@ is off in this Dia (%@): %@", name, NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?", [miss componentsJoinedByString:@"; "]];
+    return NO;
+}
+// The function and context of a probed closure field (Owner.field) in the struct at base; NULL when it is missing.
+static void *DPFnAt(uint8_t *base, NSString *key) { long o = DPOff(key); return o < 0 ? NULL : (void *)DPLabWord(base + o); }
+static void *DPCtxAt(uint8_t *base, NSString *key) { long o = DPOff(key); return o < 0 ? NULL : (void *)DPLabWord(base + o + 8); }
+static NSString *DPLabSwiftStr(uint64_t w0, uint64_t w1);
+// Feature findtab: a copy of a TabModel from TabQueryUtilities._tab. YES when the controller holds the tab; the
+// caller then owns the copy in model (at least DPSwiftSize of TabModel bytes) and destroys it.
+static BOOL DPQueryTab(uint8_t *q, NSString *tabID, uint8_t *model) {
+    typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+    TabFn fn = (TabFn)DPFnAt(q, @"Q._tab");
+    if (!fn || ![tabID isKindOfClass:NSString.class]) return NO;
+    DPSwiftStr t = DPSwiftString(tabID);
+    fn(model, t.a, t.b, DPCtxAt(q, @"Q._tab"));
+    return DPLabWord(model + DPOff(@"T.id") + 8) != 0;  // Optional<TabModel>: a non-empty id string means .some
+}
+// The content panes of a TabModel copy. contents is an IdentifiedArray: its values array is at +40, with the
+// count at +16 and the elements from +32 (the #T.contents layout fixes this).
+static uint8_t *DPTabPanes(uint8_t *model, long *n) {
+    uint8_t *vals = (uint8_t *)DPLabWord(model + DPOff(@"T.contents") + 40);
+    *n = vals ? (long)DPLabWord(vals + 16) : 0;
+    return vals ? vals + 32 : NULL;
+}
+static NSString *DPPaneID(uint8_t *pn) { long o = DPOff(@"P.id"); return DPLabSwiftStr(DPLabWord(pn + o), DPLabWord(pn + o + 8)); }
+// A pane's tabSessionID (the Chromium tab id): Optional<TabSessionID>, the Int64 then the tag (0 = .some).
+static BOOL DPPaneSession(uint8_t *pn, uint64_t *sid) {
+    long o = DPOff(@"P.tabSessionID"); uint8_t tag = 1;
+    DPLabRead(pn + o + 8, &tag, 1);
+    if (tag != 0) return NO;
+    *sid = DPLabWord(pn + o);
+    return YES;
+}
+static void DPDestroyTab(uint8_t *model) { const void *m = DPOwnerMeta(@"T"); ((void (*)(void *, const void *))DPVWT(m, 1))(model, m); }
+static NSDictionary *DPCapabilities(BOOL withLayouts) {
+    NSMutableDictionary *feat = [NSMutableDictionary dictionary], *lay = [NSMutableDictionary dictionary];
+    for (NSString *f in DPFeatureSpecs()) { NSString *e = nil; feat[f] = DPFeature(f, &e) ? @YES : e; }
+    if (withLayouts) {
+        NSMutableSet *keys = [NSMutableSet set];
+        for (NSArray *l in DPFeatureSpecs().allValues) for (NSString *k in l) if ([k hasPrefix:@"#"]) [keys addObject:[k substringFromIndex:1]];
+        for (NSString *k in keys) { const void *m = DPLayoutMeta(k); lay[k] = m ? DPLayoutHash(DPLayoutText(m, 4)) : @"type not found"; }
+    }
+    NSMutableDictionary *out = [@{ @"dia": NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?",
+                                   @"diaBuild": NSBundle.mainBundle.infoDictionary[@"CFBundleVersion"] ?: @"?", @"features": feat } mutableCopy];
+    if (withLayouts) out[@"layouts"] = lay;
+    return out;
+}
+
 // Test-lab: Dia's ApplicationController, reached through the scripting tab delegate (AppleScriptController.delegate).
 static id DPLabRoot(NSString *root, NSString *tab);
 static id DPLabAppController(void) {
@@ -1721,9 +1919,9 @@ static NSString *DPLabSwiftStr(uint64_t w0, uint64_t w1);
 static NSDictionary *DPDiaTabForSession(uint64_t session, NSString **err) {
     const void *tabMeta = DPSwiftMetadata("9TabModels0A5ModelV"), *paneMeta = DPSwiftMetadata("9TabModels19TabContentPaneModelV");
     if (!tabMeta || !paneMeta || DPSwiftSize(tabMeta) > 1024) { *err = @"missing type metadata"; return nil; }
+    if (!DPFeature(@"findtab", err)) return nil;
     size_t stride = *(size_t *)((uint8_t *)((void **)paneMeta)[-1] + 0x48);
     void (*destroy)(void *, const void *) = DPVWT(tabMeta, 1);
-    typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
     for (id sw in [NSApp valueForKey:@"appleScriptWindows"]) {
         NSWindow *w = DPWindowWithID([sw valueForKey:@"windowId"]);
         id ctls = w ? DPLabStep(DPLabStep(DPLabStep(w.windowController, @"viewModel"), @"delegate"), @"!windowBrowserContextControllers") : nil;
@@ -1741,17 +1939,13 @@ static NSDictionary *DPDiaTabForSession(uint64_t session, NSString **err) {
             // A copy: ids.array is a live view of ids, and the loop removes ids (measured: an exception with 140 tabs).
             for (NSString *tid in [ids.array copy]) {
                 uint8_t model[1024] = { 0 };
-                DPSwiftStr t = DPSwiftString(tid);
-                ((TabFn)DPLabWord(q + 144))(model, t.a, t.b, (void *)DPLabWord(q + 152));
-                if (!DPLabWord(model + 8)) continue;  // .none: this controller does not hold the tab
+                if (!DPQueryTab(q, tid, model)) continue;  // .none: this controller does not hold the tab
                 [ids removeObject:tid];
-                NSString *hit = nil;
-                uint8_t *vals = (uint8_t *)DPLabWord(model + 56);
-                long n = vals ? (long)DPLabWord(vals + 16) : 0;
+                NSString *hit = nil; long n = 0;
+                uint8_t *panes = DPTabPanes(model, &n);
                 for (long k = 0; k < n && k < 16 && !hit; k++) {
-                    uint8_t *pn = vals + 32 + stride * k, tag = 1;
-                    DPLabRead(pn + 112, &tag, 1);
-                    if (tag == 0 && DPLabWord(pn + 104) == session) hit = DPLabSwiftStr(DPLabWord(pn), DPLabWord(pn + 8));
+                    uint64_t sid = 0;
+                    if (DPPaneSession(panes + stride * k, &sid) && sid == session) hit = DPPaneID(panes + stride * k);
                 }
                 destroy(model, tabMeta);
                 if (hit) return @{ @"tab": tid, @"pane": hit, @"window": [sw valueForKey:@"windowId"] ?: @"" };
@@ -1781,18 +1975,15 @@ static id DPCtlsOf(NSWindow *w) {
 static id DPSpaceCtl(NSDictionary *req) {
     id ctls = DPCtlsOf(DPSpaceWindowFor(req));
     if (![req[@"forTab"] isKindOfClass:NSString.class]) return DPLabStep(ctls, [NSString stringWithFormat:@"{%@", req[@"ctl"] ?: @0]);
-    typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
     const void *tabMeta = DPSwiftMetadata("9TabModels0A5ModelV");
-    if (!tabMeta || DPSwiftSize(tabMeta) > 1024) return nil;
+    if (!tabMeta || DPSwiftSize(tabMeta) > 1024 || !DPFeature(@"findtab", NULL)) return nil;
     for (int i = 0; i < 8; i++) {
         id c = DPLabStep(ctls, [NSString stringWithFormat:@"{%d", i]);
         Ivar qv = c ? class_getInstanceVariable(object_getClass(c), "tabQueryUtilities") : NULL;
         if (!qv) continue;
         uint8_t *q = (uint8_t *)(__bridge void *)c + ivar_getOffset(qv), model[1024] = { 0 };
-        DPSwiftStr t = DPSwiftString(req[@"forTab"]);
-        ((TabFn)DPLabWord(q + 144))(model, t.a, t.b, (void *)DPLabWord(q + 152));
-        if (!DPLabWord(model + 8)) continue;
-        ((void (*)(void *, const void *))DPVWT(tabMeta, 1))(model, tabMeta);  // destroy the TabModel copy
+        if (!DPQueryTab(q, req[@"forTab"], model)) continue;
+        DPDestroyTab(model);
         return c;
     }
     return nil;
@@ -1816,9 +2007,14 @@ static uint8_t *DPLabWindowTabUtils(id ctl, NSString **err) {
         if (!pwt) { *err = @"no DynamicDependencyProviding conformance"; return NULL; }
         uint8_t *wtu = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(wv);
         typedef void (*AccFn)(__attribute__((swift_indirect_result)) void *, void *, const void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
+        const void *wm = DPOwnerMeta(@"W");
+        if (!wm || DPSwiftSize(wm) > 2048) { *err = @"WindowTabUtilities: type not found or too big"; return NULL; }
         uint8_t *utils = calloc(1, 2048);
         ((AccFn)DPLabWord(wtu))(utils, prov, pwt, (void *)DPLabWord(wtu + 8));
-    if (!DPLabWord(utils + 80)) { free(utils); *err = @"no WindowTabUtilities"; return NULL; }
+    // Optional<WindowTabUtilities>.none leaves no pointer in it: every closure field holds a code address.
+    BOOL some = NO;
+    for (size_t i = 0; i + 8 <= DPSwiftSize(wm) && !some; i += 8) some = DPLabWord(utils + i) >= 4096;
+    if (!some) { free(utils); *err = @"no WindowTabUtilities"; return NULL; }
     return utils;
 }
 // Test-lab: a pointer to the live value of a dependency, such as "ADKClient.ADKClient", read from the
@@ -2613,6 +2809,10 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     }
     // Test-lab diagnostic: layout of a type, or of a field path inside TabContentViewModel.State.
     // A step "?" unwraps an Optional (its payload type is the first generic argument).
+    // Read-only: the fields (name, offset, type) of the Swift structs whose closures the tab-store commands call.
+    // Which features work in this Dia, and why any is off. {"layouts": true} adds the layout hashes to record.
+    // {"layout": key} gives the text that a layout hash covers, to see what changed.
+    if ([cmd isEqualToString:@"capabilities"]) return reply(req[@"layout"] ? DPLayoutText(DPLayoutMeta(req[@"layout"]), 4) : DPCapabilities([req[@"layouts"] boolValue]), nil);
     if ([cmd isEqualToString:@"typeinfo"]) {
         if (!DPIsLab()) return reply(nil, @"typeinfo works only in the lab Dia");
         NSArray *path = req[@"path"] ?: @[];
@@ -2962,7 +3162,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         if (!iv) return reply(nil, @"no controller");
         uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(iv);
         typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
-        TabFn fn = (TabFn)DPLabWord(q + 144); void *fctx = (void *)DPLabWord(q + 152);
+        TabFn fn = (TabFn)DPFnAt(q, @"Q._tab"); void *fctx = DPCtxAt(q, @"Q._tab");
         if (!fn || ![req[@"tab"] isKindOfClass:NSString.class]) return reply(nil, @"bad tab id");
         DPSwiftStr tid = DPSwiftString(req[@"tab"]);  // Identifier<TabModel> wraps a String
         uint8_t *res = calloc(1, 1024);
@@ -2986,7 +3186,9 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
     // {"from": a tab id in that space to copy, "space": space name, "url"}. The copy gets a new tab id, a new
     // content pane id, the url, and no TabSessionID. Old references in the copy are leaked on purpose (lab only).
     if ([cmd isEqualToString:@"createtab"]) {
-        if (!DPIsDia163()) return reply(nil, @"createtab needs Dia 1.63");
+        NSString *ferr = nil;
+        if (!DPIsLab()) return reply(nil, @"createtab works only in the lab Dia");
+        if (!DPFeature(@"lab.createtab", &ferr)) return reply(nil, ferr);
         id sw = DPScriptWindowFor(req), prof = nil;
         for (id q in [sw valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) prof = q;
         Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;  // SpaceID wraps a String
@@ -3001,10 +3203,8 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
             Ivar qv = c ? class_getInstanceVariable(object_getClass(c), "tabQueryUtilities") : NULL;
             if (!qv) continue;
             uint8_t *q = (uint8_t *)(__bridge void *)c + ivar_getOffset(qv);
-            DPSwiftStr tid = DPSwiftString(req[@"from"]);
             memset(model, 0, 1024);
-            ((TabFn)DPLabWord(q + 144))(model, tid.a, tid.b, (void *)DPLabWord(q + 152));
-            if (DPLabWord(model + 8)) ctl = c;  // Optional<TabModel>: a non-empty id string means .some
+            if (DPQueryTab(q, req[@"from"], model)) ctl = c;
         }
         if (!ctl) { free(model); return reply(nil, @"no controller knows that tab"); }
         // New content pane: a copy of the first pane, with a new id, the url, and no TabSessionID.
@@ -3047,13 +3247,14 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         Ivar sv = class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities");
         uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
         typedef void (*CreateFn)(void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
-        ((CreateFn)DPLabWord(st + 16))(model, loc, (void *)DPLabWord(st + 24));
+        ((CreateFn)DPFnAt(st, @"S._createTab"))(model, loc, DPCtxAt(st, @"S._createTab"));
         return reply(@{ @"tab": tabID, @"pane": paneID, @"space": req[@"space"], @"spaceID": spaceID, @"window": windowID }, nil);
     }
     // Test-lab: a new tab through the window's WindowTabUtilities._createTab, with selection
     // .loadInBackground and a location in a space ("space" name, "ctl" controller index, "url", "index").
     if ([cmd isEqualToString:@"bgtab"]) {
-        if (!DPIsDia163()) return reply(nil, @"bgtab needs Dia 1.63");
+        NSString *ferr = nil;
+        if (!DPFeature(@"bgtab", &ferr)) return reply(nil, ferr);
         id sw = DPScriptWindowFor(req), prof = nil;
         for (id q in [sw valueForKey:@"appleScriptProfiles"]) if ([[q valueForKey:@"name"] isEqual:req[@"space"]]) prof = q;
         Ivar spv = prof ? class_getInstanceVariable(object_getClass(prof), "spaceID") : NULL;
@@ -3063,7 +3264,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(DPSpaceCtl(req), &uerr);
         if (!utils) return reply(nil, uerr);
 
-        if (req[@"info"]) {  // the static address of closure fields of WindowTabUtilities, by offset, and their contexts
+        if (req[@"info"] && DPIsLab()) {  // the static address of closure fields of WindowTabUtilities, by offset, and their contexts
             NSMutableArray *out = [NSMutableArray array];
             for (NSNumber *o in req[@"info"]) {
                 void *f = (void *)DPLabWord(utils + o.intValue), *c = (void *)DPLabWord(utils + o.intValue + 8); Dl_info di = { 0 };
@@ -3077,7 +3278,8 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         const void *ccoMeta = DPSwiftMetadata("18WindowTabUtilities18TabCreationOptionsV22ContentCreationOptionsV");
         const void *urlpMeta = DPSwiftMetadata("18WindowTabUtilities18TabCreationOptionsV22ContentCreationOptionsV18InitializationTypeO27URLInitializationParametersV");
         const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy18WindowTabUtilities18TabCreationOptionsV22ContentCreationOptionsVG");
-        if (!optMeta || !ccoMeta || !urlpMeta || !arrMeta) { free(utils); return reply(nil, @"missing type metadata"); }
+        const void *initMeta = DPLayoutMeta(@"C.initializationType");
+        if (!optMeta || !ccoMeta || !urlpMeta || !arrMeta || !initMeta || DPSwiftSize(optMeta) > 512) { free(utils); return reply(nil, @"missing type metadata"); }
         void (^nones)(uint8_t *, const void *, NSSet *) = ^(uint8_t *base, const void *meta, NSSet *skip) {
             NSDictionary *f = DPSwiftStructFields(meta);
             for (NSString *k in f) {
@@ -3095,43 +3297,53 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         *(uint64_t *)(arr + 16) = 1; *(uint64_t *)(arr + 24) = 2;
         uint8_t *cco = arr + 32; memset(cco, 0, stride);
         nones(cco, ccoMeta, [NSSet setWithObjects:@"contentPaneID", nil]);
-        DPSwiftStr ps = DPSwiftString(paneID); memcpy(cco, &ps, 16);           // contentPaneID: some
-        uint8_t *up = cco + 16;                                               // initializationType .url (tag 0 at +104)
+        DPSwiftStr ps = DPSwiftString(paneID); memcpy(cco + DPOff(@"C.contentPaneID"), &ps, 16);  // contentPaneID: some
+        // initializationType .url: the first payload case, so tag 0, in the byte after the largest payload.
+        uint8_t *up = cco + DPOff(@"C.initializationType");
         nones(up, urlpMeta, [NSSet set]);
-        memcpy(up, &u, 16); up[32] = 0; up[33] = 0; up[104] = 0;
-        cco[121] = 0;                                                         // startsMinimized
+        memcpy(up + DPOff(@"U.url"), &u, 16); up[DPOff(@"U.downloadStatus")] = 0; up[DPOff(@"U.forceAllowAutoplay")] = 0;
+        up[DPSwiftSize(initMeta) - 1] = 0;
+        cco[DPOff(@"C.startsMinimized")] = 0;
         uint8_t *opt = calloc(1, 512);
         nones(opt, optMeta, [NSSet setWithObjects:@"tabID", @"location", @"selectionOptions", nil]);
-        DPSwiftStr ts = DPSwiftString(tabID); memcpy(opt, &ts, 16);
-        *(void **)(opt + 16) = arr;
-        opt[24] = ([req[@"select"] boolValue] && DPIsLab()) ? 1 : 0;          // .loadInBackground (.select only in the lab: it shows the tab)
+        DPSwiftStr ts = DPSwiftString(tabID); memcpy(opt + DPOff(@"O.tabID"), &ts, 16);
+        *(void **)(opt + DPOff(@"O.contents")) = arr;
+        opt[DPOff(@"O.selectionOptions")] = ([req[@"select"] boolValue] && DPIsLab()) ? 1 : 0;  // .loadInBackground (.select only in the lab: it shows the tab)
+        // InsertionLocation (#O.location): parent .container(.window(space, window)) at 0 with its tag at 32,
+        // position .fromStart(index) at 40 with its tag at 48.
+        uint8_t *loc = opt + DPOff(@"O.location");
         DPSwiftStr s1 = DPSwiftString(spaceID), s2 = DPSwiftString(windowID);
-        memcpy(opt + 32, &s1, 16); memcpy(opt + 48, &s2, 16); opt[64] = 0;    // .container(.window(space, window))
-        *(int64_t *)(opt + 72) = [req[@"index"] longValue]; opt[80] = 0;      // .fromStart(index)
-        opt[272] = 0; opt[273] = 1; opt[274] = 1;                             // no window activation, no upsell, no toast
+        memcpy(loc, &s1, 16); memcpy(loc + 16, &s2, 16); loc[32] = 0;
+        *(int64_t *)(loc + 40) = [req[@"index"] longValue]; loc[48] = 0;
+        opt[DPOff(@"O.activateWindow")] = 0; opt[DPOff(@"O.skipSidebarUpsellDialog")] = 1; opt[DPOff(@"O.suppressBackgroundTabToast")] = 1;
         typedef void (*CreateFn)(void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
-        ((CreateFn)DPLabWord(utils + 80))(opt, (void *)DPLabWord(utils + 88));
+        ((CreateFn)DPFnAt(utils, @"W._createTab"))(opt, DPCtxAt(utils, @"W._createTab"));
+        free(utils);
         return reply(@{ @"tab": tabID, @"pane": paneID, @"space": req[@"space"], @"spaceID": spaceID }, nil);
     }
-    // Test-lab: a WindowTabUtilities closure of type (Identifier<TabModel>) -> (), by offset: 256 _dismissTab,
-    // 336 _selectTab, 672 _revealTabInCompactGroup. {"ctl", "at": offset, "tab"}
+    // A WindowTabUtilities closure of type (Identifier<TabModel>) -> (), by name: "_dismissTab", and in the lab
+    // "_selectTab" and "_revealTabInCompactGroup". {"ctl", "fn", "tab"}. An older server sends "at" (the
+    // Dia 1.63 offsets 256, 336, 672) instead of "fn".
     if ([cmd isEqualToString:@"wtutab"]) {
-        if (!DPIsDia163()) return reply(nil, @"wtutab needs Dia 1.63");
-        int at = [req[@"at"] intValue];
-        if (at != 256 && !(DPIsLab() && (at == 336 || at == 672))) return reply(nil, @"offset not allowed");  // _selectTab switches the space: lab only
+        NSString *fn = req[@"fn"] ?: @{ @256: @"_dismissTab", @336: @"_selectTab", @672: @"_revealTabInCompactGroup" }[req[@"at"] ?: @0], *ferr = nil;
+        BOOL dismiss = [fn isEqual:@"_dismissTab"];
+        if (!dismiss && !(DPIsLab() && ([fn isEqual:@"_selectTab"] || [fn isEqual:@"_revealTabInCompactGroup"]))) return reply(nil, @"function not allowed");  // _selectTab switches the space: lab only
+        if (!DPFeature(dismiss ? @"dismisstab" : @"lab.selecttab", &ferr)) return reply(nil, ferr);
+        NSString *key = [@"W." stringByAppendingString:fn];
         NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(DPSpaceCtl(req), &uerr);
         if (!utils) return reply(nil, uerr);
         DPSwiftStr t = DPSwiftString(req[@"tab"]);
         typedef void (*Fn)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
-        ((Fn)DPLabWord(utils + at))(t.a, t.b, (void *)DPLabWord(utils + at + 8));
+        ((Fn)DPFnAt(utils, key))(t.a, t.b, DPCtxAt(utils, key));
         free(utils);
-        return reply(@{ @"called": @(at) }, nil);
+        return reply(@{ @"called": fn }, nil);
     }
     // Test-lab: WindowTabUtilities._closeUncontainedTabContents(tabs, nil): closes tabs that no container holds.
     // Identifier<TabModel> has the layout of String, so the set uses _ContiguousArrayStorage<String>. {"ctl", "tabs"}
     if ([cmd isEqualToString:@"closeuncontained"]) {
         if (!DPIsLab()) return reply(nil, @"closeuncontained works only in the lab Dia");
-        if (!DPIsDia163()) return reply(nil, @"closeuncontained needs Dia 1.63");
+        NSString *ferr = nil;
+        if (!DPFeature(@"lab.closeuncontained", &ferr)) return reply(nil, ferr);
         NSArray *tabs = req[@"tabs"];
         const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCySSG");
         if (!tabs.count || tabs.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 tabs");
@@ -3142,14 +3354,15 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         *(uint64_t *)(arr + 16) = tabs.count; *(uint64_t *)(arr + 24) = 2 * tabs.count;
         for (NSUInteger i = 0; i < tabs.count; i++) { DPSwiftStr ts = DPSwiftString(tabs[i]); memcpy(arr + 32 + 16 * i, &ts, 16); }
         typedef void (*Fn)(void *, void *, void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
-        ((Fn)DPLabWord(utils + 192))(NULL, arr, NULL, NULL, (void *)DPLabWord(utils + 200));
+        ((Fn)DPFnAt(utils, @"W._closeUncontainedTabContents"))(NULL, arr, NULL, NULL, DPCtxAt(utils, @"W._closeUncontainedTabContents"));
         free(utils);
         return reply(@{ @"closed": tabs }, nil);
     }
     // Test-lab: WindowTabUtilities._closeContentPanes(panes, behavior, false, false, reason, source, nil).
     // {"ctl", "panes": [ids], "behavior": 0 preserve .. 4, "source": 4 programmatic}
     if ([cmd isEqualToString:@"closepanes"]) {
-        if (!DPIsDia163()) return reply(nil, @"closepanes needs Dia 1.63");
+        NSString *ferr = nil;
+        if (!DPFeature(@"closepanes", &ferr)) return reply(nil, ferr);
         NSArray *panes = req[@"panes"];
         const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy17ContentPaneModels13ContentPaneIDVG");
         if (!panes.count || panes.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 panes");
@@ -3162,32 +3375,34 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         DPSwiftStr reason = DPSwiftString(req[@"reason"] ?: @"lab");
         typedef void (*CloseFn)(void *, void *, uint8_t, uint8_t, uint8_t, uint64_t, uint64_t, uint8_t, void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
         // OrderedSet: hash storage nil (small set), then the elements array.
-        ((CloseFn)DPLabWord(utils + 208))(NULL, arr, [req[@"behavior"] unsignedCharValue], 0, 0, reason.a, reason.b, req[@"source"] ? [req[@"source"] unsignedCharValue] : 4, NULL, NULL, (void *)DPLabWord(utils + 216));
+        ((CloseFn)DPFnAt(utils, @"W._closeContentPanes"))(NULL, arr, [req[@"behavior"] unsignedCharValue], 0, 0, reason.a, reason.b, req[@"source"] ? [req[@"source"] unsignedCharValue] : 4, NULL, NULL, DPCtxAt(utils, @"W._closeContentPanes"));
         free(utils);
         return reply(@{ @"closed": panes }, nil);
     }
     // Test-lab: TabStoreUtilities._processPendingMutationsSynchronously on controller "ctl": writes pending tab changes now.
     if ([cmd isEqualToString:@"flushtabs"]) {
-        if (!DPIsDia163()) return reply(nil, @"flushtabs needs Dia 1.63");
+        NSString *ferr = nil;
+        if (!DPFeature(@"flushtabs", &ferr)) return reply(nil, ferr);
         id ctl = DPSpaceCtl(req);
         Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
         if (!sv) return reply(nil, @"no controller");
         uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
-        ((DPFnVoid)DPLabWord(st + 464))((void *)DPLabWord(st + 472));
+        ((DPFnVoid)DPFnAt(st, @"S._processPendingMutationsSynchronously"))(DPCtxAt(st, @"S._processPendingMutationsSynchronously"));
         return reply(@{ @"flushed": @YES }, nil);
     }
-    // Test-lab: TabQueryUtilities._softDeletedWindowIDs (offset 800), and for "window" the item count of
-    // _windowItemIDsAcrossSpaces (offset 688). With "restore": TabStoreUtilities._restoreWindow (offset 320).
+    // Test-lab: TabQueryUtilities._softDeletedWindowIDs, and for "window" the item count of
+    // _windowItemIDsAcrossSpaces. With "restore": TabStoreUtilities._restoreWindow.
     if ([cmd isEqualToString:@"storewindows"]) {
         if (!DPIsLab()) return reply(nil, @"storewindows works only in the lab Dia");
-        if (!DPIsDia163()) return reply(nil, @"storewindows needs Dia 1.63");
+        NSString *ferr = nil;
+        if (!DPFeature(@"lab.storewindows", &ferr)) return reply(nil, ferr);
         id ctl = DPSpaceCtl(req);
         Ivar qv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
         Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
         if (!qv || !sv) return reply(nil, @"no controller");
         uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(qv), *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
         NSMutableDictionary *out = [NSMutableDictionary dictionary];
-        uint8_t *arr = ((DPFnVoid)DPLabWord(q + 800))((void *)DPLabWord(q + 808));
+        uint8_t *arr = ((DPFnVoid)DPFnAt(q, @"Q._softDeletedWindowIDs"))(DPCtxAt(q, @"Q._softDeletedWindowIDs"));
         long n = arr ? (long)DPLabWord(arr + 16) : 0; NSMutableArray *ids = [NSMutableArray array];
         for (long i = 0; i < n && i < 50; i++) [ids addObject:DPLabSwiftStr(DPLabWord(arr + 32 + 16 * i), DPLabWord(arr + 40 + 16 * i)) ?: @"?"];
         out[@"softDeletedWindows"] = ids;
@@ -3196,7 +3411,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
             // OrderedSet<TabItem.ID> comes back in two registers: hash storage, elements array. The count is enough.
             typedef struct { void *storage, *elements; } DPOSet;
             typedef DPOSet (*SetFn2)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
-            DPOSet os = ((SetFn2)DPLabWord(q + 688))(w.a, w.b, (void *)DPLabWord(q + 696));
+            DPOSet os = ((SetFn2)DPFnAt(q, @"Q._windowItemIDsAcrossSpaces"))(w.a, w.b, DPCtxAt(q, @"Q._windowItemIDsAcrossSpaces"));
             long ni = os.elements ? (long)DPLabWord((uint8_t *)os.elements + 16) : -1;
             out[@"windowItems"] = @(ni);
             NSMutableArray *items = [NSMutableArray array];  // TabItem.ID: String, then the case byte (0 tab, 1 group); stride 24
@@ -3205,16 +3420,17 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
             if ([req[@"restore"] boolValue]) {
                 DPSwiftStr w2 = DPSwiftString(req[@"window"]);
                 typedef BOOL (*RFn)(uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
-                out[@"restored"] = @(((RFn)DPLabWord(st + 320))(w2.a, w2.b, (void *)DPLabWord(st + 328)));
+                out[@"restored"] = @(((RFn)DPFnAt(st, @"S._restoreWindow"))(w2.a, w2.b, DPCtxAt(st, @"S._restoreWindow")));
             }
         }
         return reply(out, nil);
     }
-    // Test-lab: TabStoreUtilities._moveItems (offset 96): moves tabs into .container(.window(space, window)) at
+    // Test-lab: TabStoreUtilities._moveItems: moves tabs into .container(.window(space, window)) at
     // .fromEnd(0), style .includingLeadingMovedItem. {"ctl", "tabs": [ids], "space": name}
     if ([cmd isEqualToString:@"moveitems"]) {
         if (!DPIsLab()) return reply(nil, @"moveitems works only in the lab Dia");
-        if (!DPIsDia163()) return reply(nil, @"moveitems needs Dia 1.63");
+        NSString *ferr = nil;
+        if (!DPFeature(@"lab.moveitems", &ferr)) return reply(nil, ferr);
         NSArray *tabs = req[@"tabs"];
         const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCy9TabModels7TabItemO2IDOG");
         if (!tabs.count || tabs.count > 15 || !arrMeta) return reply(nil, @"give 1 to 15 tabs");
@@ -3237,10 +3453,10 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         memcpy(loc, &s1, 16); memcpy(loc + 16, &s2, 16); loc[32] = 0;
         *(int64_t *)(loc + 40) = 0; loc[48] = 1;                              // .fromEnd(0)
         typedef BOOL (*MoveFn)(void *, void *, void *, uint8_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
-        BOOL ok = ((MoveFn)DPLabWord(st + 96))(NULL, arr, loc, 0, (void *)DPLabWord(st + 104));
+        BOOL ok = ((MoveFn)DPFnAt(st, @"S._moveItems"))(NULL, arr, loc, 0, DPCtxAt(st, @"S._moveItems"));
         return reply(@{ @"moved": @(ok), @"window": windowID, @"spaceID": spaceID }, nil);
     }
-    // Test-lab: the content panes of a tab from TabQueryUtilities._tab: id, tabSessionID, title. It reads
+    // The content panes of a tab from TabQueryUtilities._tab: id and tabSessionID. It reads
     // only typed fields, never probes words as objects. {"ctl", "tab"}
     // The Dia tab id and content pane id for a Chromium tab id: {"chromeTabId"}. Read-only; works outside the lab.
     // Take over: the user clicked "Take over" in the toolbar list, so the user's window shows the tab.
@@ -3256,58 +3472,51 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         return;
     }
     if ([cmd isEqualToString:@"diatab"]) {
-        if (!DPIsDia163()) return reply(nil, @"diatab needs Dia 1.63");
         if (![req[@"chromeTabId"] isKindOfClass:NSNumber.class]) return reply(nil, @"chromeTabId is required");
         NSString *err = nil;
         NSDictionary *r = DPDiaTabForSession([req[@"chromeTabId"] unsignedLongLongValue], &err);
         return reply(r, r ? nil : err);
     }
     if ([cmd isEqualToString:@"tabpanes"]) {
-        if (!DPIsDia163()) return reply(nil, @"tabpanes needs Dia 1.63");
+        NSString *ferr = nil;
+        if (!DPFeature(@"findtab", &ferr)) return reply(nil, ferr);
         id ctl = DPSpaceCtl(req);
         Ivar qv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities") : NULL;
         if (!qv || !req[@"tab"]) return reply(nil, @"no controller or tab");
         uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(qv);
-        typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
         uint8_t model[1024] = { 0 };
-        DPSwiftStr tid = DPSwiftString(req[@"tab"]);
-        ((TabFn)DPLabWord(q + 144))(model, tid.a, tid.b, (void *)DPLabWord(q + 152));
-        if (!DPLabWord(model + 8)) return reply(nil, @"no such tab in that controller");
-        const void *paneMeta = DPSwiftMetadata("9TabModels19TabContentPaneModelV");
+        if (DPSwiftSize(DPOwnerMeta(@"T")) > sizeof model || !DPQueryTab(q, req[@"tab"], model)) return reply(nil, @"no such tab in that controller");
+        const void *paneMeta = DPOwnerMeta(@"P");
         size_t stride = *(size_t *)((uint8_t *)((void **)paneMeta)[-1] + 0x48);
-        uint8_t *vals = (uint8_t *)DPLabWord(model + 56);
-        long n = vals ? (long)DPLabWord(vals + 16) : 0;
+        long n = 0; uint8_t *panes = DPTabPanes(model, &n);
         NSMutableArray *out = [NSMutableArray array];
         for (long i = 0; i < n && i < 8; i++) {
-            uint8_t *pn = vals + 32 + stride * i, tag = 1, vtag = 0;
-            DPLabRead(pn + 112, &tag, 1); DPLabRead(pn + 72, &vtag, 1);
-            NSMutableDictionary *d = [@{ @"pane": DPLabSwiftStr(DPLabWord(pn), DPLabWord(pn + 8)) ?: @"?", @"variant": @(vtag) } mutableCopy];
-            d[@"tabSessionID"] = tag == 0 ? @(DPLabWord(pn + 104)) : [NSNull null];
-            if (vtag == 0) d[@"title"] = DPLabSwiftStr(DPLabWord(pn + 32), DPLabWord(pn + 40)) ?: [NSNull null];
-            [out addObject:d];
+            uint8_t *pn = panes + stride * i; uint64_t sid = 0;
+            [out addObject:@{ @"pane": DPPaneID(pn) ?: @"?", @"tabSessionID": DPPaneSession(pn, &sid) ? @(sid) : [NSNull null] }];
         }
+        DPDestroyTab(model);
         return reply(@{ @"tab": req[@"tab"], @"panes": out }, nil);
     }
     // Test-lab: TabStoreUtilities._moveContent(pane, tab, position) on controller "ctl". Moves a content pane
     // into a tab. {"pane", "tab", "index", "end": true for .fromEnd}
     if ([cmd isEqualToString:@"movecontent"]) {
-        if (!DPIsDia163()) return reply(nil, @"movecontent needs Dia 1.63");
+        NSString *ferr = nil;
+        if (!DPFeature(@"movecontent", &ferr)) return reply(nil, ferr);
         id ctl = DPSpaceCtl(req);
         Ivar sv = ctl ? class_getInstanceVariable(object_getClass(ctl), "tabStoreUtilities") : NULL;
         if (!sv || !req[@"pane"] || !req[@"tab"]) return reply(nil, @"no controller, pane or tab");
         uint8_t *st = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(sv);
         DPSwiftStr p = DPSwiftString(req[@"pane"]), t = DPSwiftString(req[@"tab"]);
         typedef BOOL (*MoveFn)(uint64_t, uint64_t, uint64_t, uint64_t, int64_t, uint8_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
-        BOOL ok = ((MoveFn)DPLabWord(st + 128))(p.a, p.b, t.a, t.b, [req[@"index"] longValue], [req[@"end"] boolValue] ? 1 : 0, (void *)DPLabWord(st + 136));
+        BOOL ok = ((MoveFn)DPFnAt(st, @"S._moveContent"))(p.a, p.b, t.a, t.b, [req[@"index"] longValue], [req[@"end"] boolValue] ? 1 : 0, DPCtxAt(st, @"S._moveContent"));
         NSMutableDictionary *out = [@{ @"moved": @(ok) } mutableCopy];
         if (req[@"closeTab"]) {  // then, in the same main-queue turn, close the emptied tab through WindowTabUtilities._closeTabs
             Ivar qv = class_getInstanceVariable(object_getClass(ctl), "tabQueryUtilities");
             uint8_t *q = (uint8_t *)(__bridge void *)ctl + ivar_getOffset(qv);
-            typedef void (*TabFn)(__attribute__((swift_indirect_result)) void *, uint64_t, uint64_t, __attribute__((swift_context)) void *) __attribute__((swiftcall));
             uint8_t model[1024] = { 0 };
-            DPSwiftStr ct = DPSwiftString(req[@"closeTab"]);
-            ((TabFn)DPLabWord(q + 144))(model, ct.a, ct.b, (void *)DPLabWord(q + 152));
-            out[@"closeTabStillInStore"] = @(DPLabWord(model + 8) != 0);
+            BOOL still = DPSwiftSize(DPOwnerMeta(@"T")) <= sizeof model && DPQueryTab(q, req[@"closeTab"], model);
+            if (still) DPDestroyTab(model);
+            out[@"closeTabStillInStore"] = @(still);
             NSString *uerr = nil; uint8_t *utils = DPLabWindowTabUtils(DPSpaceCtl(req), &uerr);
             const void *arrMeta = DPSwiftMetadata("s23_ContiguousArrayStorageCySSG");
             if (!utils || !arrMeta) return reply(nil, uerr ?: @"no array type");
@@ -3318,7 +3527,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
             DPSwiftStr reason = DPSwiftString(@"lab");
             typedef void (*CloseTabsFn)(void *, void *, uint8_t, uint8_t, uint8_t, uint64_t, uint64_t, uint8_t, void *, void *, __attribute__((swift_context)) void *) __attribute__((swiftcall));
             // (tabs, behavior, false, false, reason, scope nil = 2, completion nil)
-            ((CloseTabsFn)DPLabWord(utils + 160))(NULL, arr, req[@"behavior"] ? [req[@"behavior"] unsignedCharValue] : 2, 0, 0, reason.a, reason.b, 2, NULL, NULL, (void *)DPLabWord(utils + 168));
+            ((CloseTabsFn)DPFnAt(utils, @"W._closeTabs"))(NULL, arr, req[@"behavior"] ? [req[@"behavior"] unsignedCharValue] : 2, 0, 0, reason.a, reason.b, 2, NULL, NULL, DPCtxAt(utils, @"W._closeTabs"));
             free(utils);
             out[@"closedTab"] = req[@"closeTab"];
         }
