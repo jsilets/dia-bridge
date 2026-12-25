@@ -519,6 +519,23 @@ test("open_in_space with space and url makes a background tab in a hidden space 
   } finally { host.stop(true); }
 });
 
+
+test("work_on_tab on the user's tab in a hidden space keeps it in its space, out of any group", async () => {
+  const store = fakeStore();
+  const host = startFakeHost(store.handler);
+  try {
+    const r = await callTool("open_in_space", { diaTabId: "SLEEP-1" }, "claude-code");
+    const before = tabs.find(t => t.id === r.tabId)!;
+    // A Chrome group would move the tab out of its hidden space in Dia.
+    const w = await callTool("work_on_tab", { tabId: r.tabId }, "claude-code");
+    expect(w).toMatchObject({ tabId: r.tabId, mode: "inspace", agentGroup: -1 });
+    expect(tabs.find(t => t.id === r.tabId)).toMatchObject({ groupId: -1, windowId: before.windowId });
+    const f = await callTool("finish", { tabId: r.tabId }, "claude-code");
+    expect(f[0].restored).toBe("nothing moved: the tab stayed in its space");
+    expect(tabs.find(t => t.id === r.tabId)).toMatchObject({ groupId: -1, windowId: before.windowId });
+    expect(store.second.map(t => t.id)).toEqual(["SLEEP-1"]);
+  } finally { host.stop(true); }
+});
 // ---- the toolbar list: the user takes a tab back ----
 
 test("Stop in the toolbar list ends the agent's work, keeps the tab, and refuses the agent after", async () => {
