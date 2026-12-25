@@ -1,18 +1,24 @@
 #!/bin/sh
 # Keeps the dia-bridge daemon running at login, so the extension can always connect.
+# launchd runs a one-file bundle of the daemon in Application Support, not the repo: a launchd job that
+# reads ~/Documents waits on a macOS privacy prompt for the Documents folder, and the daemon never starts.
+# Run this again after you change server/, to install the new daemon.
 # Undo: launchctl bootout gui/$(id -u)/co.dia-bridge.daemon && rm ~/Library/LaunchAgents/co.dia-bridge.daemon.plist
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 bun=$(command -v bun)
+support="$HOME/Library/Application Support/dia-bridge"
 plist="$HOME/Library/LaunchAgents/co.dia-bridge.daemon.plist"
-log="$HOME/Library/Application Support/dia-bridge/daemon.log"
-mkdir -p "$(dirname "$log")"
+log="$support/daemon.log"
+mkdir -p "$support"
+"$bun" build "$here/server/daemon.ts" --target=bun --outfile "$support/daemon.js" >/dev/null
 cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>co.dia-bridge.daemon</string>
-  <key>ProgramArguments</key><array><string>$bun</string><string>$here/server/daemon.ts</string></array>
+  <key>ProgramArguments</key><array><string>$bun</string><string>$support/daemon.js</string></array>
+  <key>WorkingDirectory</key><string>$support</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>$log</string>
@@ -20,5 +26,7 @@ cat > "$plist" <<PLIST
 </dict></plist>
 PLIST
 launchctl bootout "gui/$(id -u)/co.dia-bridge.daemon" 2>/dev/null || true
+# bootout returns before the old job is gone, and bootstrap fails with error 5 until then.
+for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$(id -u)/co.dia-bridge.daemon" >/dev/null 2>&1 || break; sleep 0.5; done
 launchctl bootstrap "gui/$(id -u)" "$plist"
 echo "dia-bridge daemon runs at login. Log: $log"

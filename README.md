@@ -78,7 +78,7 @@ bun server/cli.ts click --tabId 123 --ref e5
 | `handoff`, `handoff_wait` | Ask you to do a step only you can do (CAPTCHA, 2FA). |
 | `sidebar`, `sidebar_menu`, `group_icon`, `group_icon_names` | Sidebar control through AgentHost, for a tab given by `tabId`. `group_icon_names` lists the icon names that `group_icon` accepts. |
 
-The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. If the repo sits under `~/Documents`, macOS can ask once for Documents access for `bun`.
+The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. The script bundles the daemon into one file, `daemon.js` in Application Support, and launchd runs that file. launchd does not run the repo itself: a launchd job that reads `~/Documents` waits on a macOS privacy prompt, and the daemon never starts. Run the script again after you change `server/`.
 
 ## The toolbar icon
 
