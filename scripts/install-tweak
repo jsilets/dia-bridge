@@ -2,15 +2,23 @@
 # Installs the parts that live inside Dia:
 #  - tweak/AgentHost -> DiaTweaks' local folder, then builds it
 #  - extension/      -> ~/Library/Application Support/dia-bridge/extension (AgentHost loads it in every profile)
-# Relaunch Dia afterwards. These are copies, not symlinks: a link into ~/Documents makes Dia wait
-# at launch on a hidden macOS privacy prompt for the Documents folder.
+# It copies only when the files differ, and it says when Dia needs a relaunch to load them.
+# These are copies, not symlinks: a link into ~/Documents makes Dia wait at launch on a hidden macOS
+# privacy prompt for the Documents folder.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 support="$HOME/Library/Application Support"
 tweak="$support/DiaPatches/local/AgentHost"
 ext="$support/dia-bridge/extension"
+changed=0
 mkdir -p "$tweak" "$ext"
-cp "$here/tweak/AgentHost/"*.m "$tweak/"
-cp -R "$here/extension/." "$ext/"
-PATH=/usr/bin:$PATH "$support/DiaPatches/bin/diatweaks" local build AgentHost
-echo "Relaunch Dia to load the tweak and the extension."
+if ! diff -rq "$here/tweak/AgentHost" "$tweak" >/dev/null 2>&1; then
+  cp "$here/tweak/AgentHost/"*.m "$tweak/"
+  PATH=/usr/bin:$PATH "$support/DiaPatches/bin/diatweaks" local build AgentHost
+  changed=1
+fi
+if ! diff -rq "$here/extension" "$ext" >/dev/null 2>&1; then
+  rm -rf "$ext" && mkdir -p "$ext" && cp -R "$here/extension/." "$ext/"
+  changed=1
+fi
+if [ "$changed" = 1 ]; then echo "tweak or extension changed: relaunch Dia to load them"; else echo "tweak and extension unchanged"; fi

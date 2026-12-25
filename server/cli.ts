@@ -28,11 +28,12 @@ function parseArgs(list: string[], schema: Record<string, any>) {
 function usage() {
   console.log("usage: dia-bridge <tool> [--key value ...]\n\ntools:");
   for (const t of TOOLS) console.log(`  ${t.name.padEnd(14)} ${t.description}`);
-  console.log("\n  daemon         run the daemon in the foreground\n  resume         let agents run again after you clicked OK on Dia's debug bar");
+  console.log("\n  doctor         check every part of the install, with a fix for each failure\n  daemon         run the daemon in the foreground\n  resume         let agents run again after you clicked OK on Dia's debug bar");
 }
 
 if (!cmd || cmd === "help" || cmd === "--help" || cmd === "tools") { usage(); process.exit(0); }
 if (cmd === "daemon") { await import("./daemon"); }
+else if (cmd === "doctor") { const { printDoctor } = await import("./doctor"); process.exit((await printDoctor()) ? 0 : 1); }
 else {
   const tool = TOOLS.find(t => t.name === cmd);
   if (!tool && cmd !== "resume") { console.error(`unknown command ${cmd}`); usage(); process.exit(2); }

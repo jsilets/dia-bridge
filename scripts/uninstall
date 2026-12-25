@@ -1,0 +1,30 @@
+#!/bin/sh
+# Removes what scripts/install added. It moves files to the Trash, so you can get them back.
+#   --dry-run  print each step and change nothing
+# It keeps Bun, Dia and DiaTweaks, and it keeps this repo.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+dry=0
+for a in "$@"; do case "$a" in --dry-run) dry=1 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
+support="$HOME/Library/Application Support"
+diatweaks() { PATH=/usr/bin:$PATH "$support/DiaPatches/bin/diatweaks" "$@"; }
+do_() { if [ "$dry" = 1 ]; then echo "would run: $*"; else echo "+ $*"; "$@" || true; fi; }
+
+# 1. The daemon's launchd job.
+do_ launchctl bootout "gui/$(id -u)/co.dia-bridge.daemon"
+[ -f "$HOME/Library/LaunchAgents/co.dia-bridge.daemon.plist" ] && do_ mv "$HOME/Library/LaunchAgents/co.dia-bridge.daemon.plist" "$HOME/.Trash/co.dia-bridge.daemon.plist"
+
+# 2. The MCP server, only where it points at this copy of dia-bridge.
+if command -v claude >/dev/null && claude mcp get dia-bridge 2>/dev/null | grep -q "$here/server/mcp.ts"; then do_ claude mcp remove --scope user dia-bridge; fi
+if command -v codex >/dev/null && codex mcp get dia-bridge 2>/dev/null | grep -q "$here/server/mcp.ts"; then do_ codex mcp remove dia-bridge; fi
+
+# 3. The AgentHost tweak. DiaTweaks moves the tweak folder to the Trash.
+if [ -x "$support/DiaPatches/bin/diatweaks" ]; then
+  do_ diatweaks disable agentHost
+  do_ diatweaks local remove --yes AgentHost
+fi
+
+# 4. The installed copies: extension, core, daemon bundle, manifest and logs.
+[ -d "$support/dia-bridge" ] && do_ mv "$support/dia-bridge" "$HOME/.Trash/dia-bridge-$(date +%Y%m%d%H%M%S)"
+
+echo "Relaunch Dia to unload the tweak and the extension."

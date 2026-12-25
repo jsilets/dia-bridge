@@ -11,7 +11,9 @@ support="$HOME/Library/Application Support/dia-bridge"
 plist="$HOME/Library/LaunchAgents/co.dia-bridge.daemon.plist"
 log="$support/daemon.log"
 mkdir -p "$support"
-"$bun" build "$here/server/daemon.ts" --target=bun --outfile "$support/daemon.js" >/dev/null
+# The bundle reports its build id in the status tool, so dia-bridge doctor can tell an old daemon apart.
+build=$("$bun" "$here/server/doctor.ts" daemon-build)
+"$bun" build "$here/server/daemon.ts" --target=bun --define "DIA_BRIDGE_BUILD=\"$build\"" --outfile "$support/daemon.js" >/dev/null
 cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

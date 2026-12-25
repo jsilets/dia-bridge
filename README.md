@@ -20,7 +20,7 @@ Status: early. The tab, page and handoff tools pass tests against a fake extensi
 | `server/mcp.ts` | An MCP stdio server. It starts the daemon when it is not running. |
 | `server/cli.ts` | The `dia-bridge` CLI. Each tool is a subcommand. |
 | `tweak/AgentHost/` | A local [DiaTweaks](https://github.com/JaceThings/DiaTweaks) tweak that runs inside Dia. It listens on `~/Library/Application Support/dia-bridge/host.sock` and loads the core. It also catches a group's menu before Dia shows it. |
-| `core/` | The sidebar commands (rows, menus, nest, icon). AgentHost loads them as a dylib. `scripts/build-core` builds a new core and loads it into the running Dia, with no relaunch. |
+| `core/` | The sidebar commands (rows, menus, nest, icon). AgentHost loads them as a dylib. `scripts/build-core` builds a new core and loads it into the running Dia, with no relaunch (for quick tests). |
 | `tools/` | Swift helpers from the research: background clicks, Accessibility presses, window order checks. |
 
 ## What we measured
@@ -36,27 +36,78 @@ Status: early. The tab, page and handoff tools pass tests against a fake extensi
 - Dia fires no `chrome.tabGroups.onRemoved` when a group goes away, for example by "Separate Tabs" or an ungroup.
 - A Chromium window with no Dia window (0 by 0, left by a tab that Dia dropped) makes `tabGroups.query({})` and `tabGroups.get` hang. `tabGroups.query({windowId})` for a real window answers. Measured in the lab, 2026-12-24.
 
-## Set up
+## Install
 
-Needs [Bun](https://bun.sh).
+You need:
+
+- macOS on Apple silicon.
+- [Bun](https://bun.sh).
+- [Dia](https://www.diabrowser.com) in `/Applications`.
+- [DiaTweaks](https://github.com/JaceThings/DiaTweaks), installed from source at a commit you reviewed. The install script does not install it for you.
+
+Then run one command from the repo:
 
 ```sh
-bun install
+scripts/install
 ```
 
-Load `extension/` in Dia (Extensions, Developer mode, Load unpacked). Or install the tweak below: AgentHost then loads the extension in every Dia profile.
+The script does these steps. Each step changes only what differs, so you can run it again at any time.
 
-Add the MCP server to your agent:
+1. It installs the packages (`bun install`).
+2. It copies the AgentHost tweak into DiaTweaks and builds it. It copies the extension to `~/Library/Application Support/dia-bridge/extension`. AgentHost loads the extension in every Dia profile.
+3. It builds the core into `~/Library/Application Support/dia-bridge/core`.
+4. It installs the daemon as the launchd job `co.dia-bridge.daemon`, so it runs at login.
+5. It adds the MCP server to Claude Code and Codex, if they are installed and do not have it yet.
+6. It writes a manifest of what it installed (`install.json`), and runs `dia-bridge doctor`.
+
+Dia loads the tweak, the extension and the core at launch. When one of them changed, the script tells you to relaunch Dia. `scripts/install --relaunch` quits Dia and opens it again in the background. Use `--no-mcp` to skip step 5.
+
+The scripts copy files. They do not link into the repo: a link into `~/Documents` makes Dia and launchd wait on a hidden macOS privacy prompt.
+
+### Check the install
 
 ```sh
-claude mcp add dia-bridge -- bun /path/to/dia-bridge/server/mcp.ts
+bun server/cli.ts doctor
+```
+
+Doctor prints one line for each check, with a fix for each failure. It checks:
+
+- Bun, Dia, DiaTweaks, and that the AgentHost tweak is on.
+- The repo against the manifest: did the code change since the install?
+- The installed files against the manifest: did something else change them?
+- The running parts against the installed files: the daemon build, the extension version in each profile, and the core that Dia loaded.
+- The core features in this Dia version (see [Dia updates](#dia-updates)).
+- The MCP server in Claude Code and Codex.
+
+### Add the MCP server to other agents
+
+`scripts/install` adds the server to Claude Code and Codex. For another client, add it yourself:
+
+```sh
+claude mcp add --scope user dia-bridge -- bun /path/to/dia-bridge/server/mcp.ts
 codex mcp add dia-bridge -- bun /path/to/dia-bridge/server/mcp.ts
 gemini mcp add dia-bridge bun /path/to/dia-bridge/server/mcp.ts
 ```
 
+A client with a JSON config (Cursor, Claude Desktop and others):
+
+```json
+{ "mcpServers": { "dia-bridge": { "command": "bun", "args": ["/path/to/dia-bridge/server/mcp.ts"] } } }
+```
+
+Codex in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.dia-bridge]
+command = "bun"
+args = ["/path/to/dia-bridge/server/mcp.ts"]
+```
+
 The agent's name comes from the MCP client. Set `DIA_BRIDGE_AGENT` to change it. Each agent gets its own group, named after the agent: "Claude", "Codex", "Gemini", "Cursor" or "GPT".
 
-Or use the CLI:
+### The CLI
+
+Each MCP tool is also a CLI command:
 
 ```sh
 bun server/cli.ts tools
@@ -64,6 +115,28 @@ bun server/cli.ts tab_open --url https://example.com
 bun server/cli.ts snapshot --tabId 123
 bun server/cli.ts click --tabId 123 --ref e5
 ```
+
+### After a Dia update
+
+1. Run `bun server/cli.ts doctor`.
+2. If DiaTweaks says Dia needs a new patch, follow its steps, then run `scripts/install --relaunch`.
+3. If doctor says a core feature is off, only that feature stops working. The other tools keep working. See [Dia updates](#dia-updates) for how to fix it, or open an issue with the doctor output.
+
+### Update dia-bridge
+
+```sh
+git pull
+scripts/install --relaunch
+```
+
+### Uninstall
+
+```sh
+scripts/uninstall --dry-run   # shows each step
+scripts/uninstall
+```
+
+It stops the daemon and removes its launchd job. It removes the MCP server from Claude Code and Codex, where it points at this copy. It turns the tweak off and removes it. It moves the installed files to the Trash. Bun, Dia, DiaTweaks and the repo stay. Relaunch Dia after it.
 
 ## Tools
 
@@ -78,7 +151,7 @@ bun server/cli.ts click --tabId 123 --ref e5
 | `handoff`, `handoff_wait` | Ask you to do a step only you can do (CAPTCHA, 2FA). |
 | `sidebar`, `sidebar_menu`, `group_icon`, `group_icon_names` | Sidebar control through AgentHost, for a tab given by `tabId`. `group_icon_names` lists the icon names that `group_icon` accepts. |
 
-The MCP server and the CLI start the daemon when it is not running. To keep it running at login, run `scripts/install-launchd`. The script bundles the daemon into one file, `daemon.js` in Application Support, and launchd runs that file. launchd does not run the repo itself: a launchd job that reads `~/Documents` waits on a macOS privacy prompt, and the daemon never starts. Run the script again after you change `server/`.
+The MCP server and the CLI start the daemon when it is not running. `scripts/install` keeps it running at login, through `scripts/install-launchd`. The script bundles the daemon into one file, `daemon.js` in Application Support, and launchd runs that file. launchd does not run the repo itself: a launchd job that reads `~/Documents` waits on a macOS privacy prompt, and the daemon never starts. Run `scripts/install` again after you change `server/`. Doctor warns when the daemon runs an older build.
 
 ## The toolbar icon
 
@@ -165,7 +238,7 @@ The bridge checks the page again every 1.5 seconds. When the step is gone, the l
 
 ## No debug bar
 
-The AgentHost tweak starts Dia with `--silent-debugger-extension-api`, so Dia shows no "started debugging this browser" bar. The toolbar icon, the agent groups and the tab rows show agent work instead. The tweak also adds `--enable-applescript-javascript`. Relaunch Dia once after `scripts/install-tweak` to apply both flags.
+The AgentHost tweak starts Dia with `--silent-debugger-extension-api`, so Dia shows no "started debugging this browser" bar. The toolbar icon, the agent groups and the tab rows show agent work instead. The tweak also adds `--enable-applescript-javascript`. Relaunch Dia once after `scripts/install` to apply both flags.
 
 Do not reload the extension with `chrome.runtime.reload()`. Dia then treats it as a plain unpacked extension and turns it off, because developer mode is off. Relaunch Dia to load new extension files.
 
@@ -312,13 +385,3 @@ When a Dia update turns a feature off:
 1. Run `{"cmd":"capabilities","layouts":true}` for the new hashes, and `{"cmd":"capabilities","layout":"<key>"}` for the text that a hash covers.
 2. Compare the text with the old Dia to see what changed. Fix the code if a field or case that the core writes moved.
 3. Test the feature in the lab Dia. Then record the new hash in `DPLayoutFingerprints`.
-
-## Install the tweak
-
-DiaTweaks must be installed first, from source at a commit you reviewed.
-
-```sh
-scripts/install-tweak   # copies the tweak and the extension, builds the tweak; then relaunch Dia
-```
-
-The script copies the tweak. It does not link it. A link into `~/Documents` makes Dia wait at launch on a hidden macOS privacy prompt.

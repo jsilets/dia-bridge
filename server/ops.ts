@@ -600,10 +600,14 @@ const num = (description: string) => ({ type: "number", description });
 const str = (description: string) => ({ type: "string", description });
 const bool = (description: string) => ({ type: "boolean", description });
 
+// install-launchd puts the build id of the daemon bundle here (bun build --define). From source it is "source".
+declare const DIA_BRIDGE_BUILD: string | undefined;
+const DAEMON_BUILD = typeof DIA_BRIDGE_BUILD === "string" ? DIA_BRIDGE_BUILD : "source";
+
 export const TOOLS: Tool[] = [
   { name: "status", description: "Show whether Dia's extension and the AgentHost tweak are connected, and whether the user stopped agents.",
     input: {}, async run(ctx) {
-      return { extension: ctx.ext.connected() ? ctx.ext.info() : "not connected", profiles: ctx.ext.connected() ? await ctx.ext.call("connections", null) : [], agentHost: await hostAvailable(),
+      return { daemonBuild: DAEMON_BUILD, extension: ctx.ext.connected() ? ctx.ext.info() : "not connected", profiles: ctx.ext.connected() ? await ctx.ext.call("connections", null) : [], agentHost: await hostAvailable(),
         core: await hostCall("capabilities", {}).catch((e: any) => ({ error: String(e?.message ?? e) })),
         stopped: state.stopped ? new Date(state.stopped.at).toISOString() : false, working: [...state.work.keys()],
         lines: Object.fromEntries([...state.lines].map(([id, l]) => [id, { agent: agentLabel(l.agent), line: l.text, needsYou: state.needs.has(id) }])) };
