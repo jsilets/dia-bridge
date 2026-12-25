@@ -1,18 +1,36 @@
 #!/bin/sh
-# Builds core/Core.m into a dylib and tells AgentHost, inside Dia, to load it. No Dia relaunch.
+# Builds core/Core.m into a dylib in ~/Library/Application Support/dia-bridge/core.
+# It skips the build when Core.m and the DiaTweaks headers did not change since the newest dylib.
+# By default it tells AgentHost, inside Dia, to load the new core now (no relaunch). The old core's
+# timers keep running until the next relaunch, so use this for quick tests.
+#   --no-reload  build only. Dia loads the new core at its next launch. scripts/install uses this.
+#   --force      build even when nothing changed.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
+reload=1; force=0
+for a in "$@"; do case "$a" in --no-reload) reload=0 ;; --force) force=1 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
 support="$HOME/Library/Application Support"
 src=$(cat "$support/DiaPatches/source-dir")/src/dylib
 out="$support/dia-bridge/core"
 mkdir -p "$out" && chmod 700 "$out"
+stamp=$( (cat "$here/core/Core.m"; find "$src" -name '*.h' -type f | sort | xargs cat) | shasum -a 256 | cut -c1-16)
+newest=$(ls -t "$out"/core-*.dylib 2>/dev/null | head -1 || true)
+if [ "$force" = 0 ] && [ -n "$newest" ] && [ "$(cat "$out/core.stamp" 2>/dev/null)" = "$stamp $(basename "$newest")" ]; then
+  echo "core unchanged: $(basename "$newest")"
+  exit 0
+fi
 lib="$out/core-$(date +%Y%m%d%H%M%S).dylib"
 clang -dynamiclib -fobjc-arc -fvisibility=hidden -O1 -arch arm64 -mmacosx-version-min=14.0 \
   -framework AppKit -framework Foundation -undefined dynamic_lookup \
   $(find "$src" -type d | sed 's/^/-I/' | tr '\n' ' ') \
-  -o "$lib" "$here/core/Core.m"
+  -o "$lib" "$here/core/Core.m" 2>&1 | grep -E "error" >&2 || true
+[ -f "$lib" ] || { echo "core build failed" >&2; exit 1; }
 chmod 644 "$lib"
 codesign -f -s - "$lib" 2>/dev/null
+echo "$stamp $(basename "$lib")" > "$out/core.stamp"
 ls -t "$out"/core-*.dylib | tail -n +4 | xargs rm -f   # keep the 3 newest
+echo "built $(basename "$lib")"
 sock="$support/dia-bridge/host.sock"
-[ -S "$sock" ] && printf '{"cmd":"reload"}\n' | nc -U -w 5 "$sock" || echo "built $lib (Dia not running)"
+if [ "$reload" = 1 ]; then
+  [ -S "$sock" ] && printf '{"cmd":"reload"}\n' | nc -U -w 5 "$sock" || echo "Dia is not running: it loads the core at launch"
+fi
