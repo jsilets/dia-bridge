@@ -1,3 +1,3 @@
 #!/bin/sh
 # Builds the core into the lab2 Dia only, then re-sends labquiet.
-cd /Users/josh/.t3/worktrees/GitHub/t3-149b9d03-bbdb9072e0c7651a/dia-bridge-lab2 && HOME=$HOME/DiaLab2/home sh scripts/build-core && echo && ~/DiaLab2/bin/h '{"cmd":"labquiet"}'
+cd "$(dirname "$0")/../.." && HOME=$HOME/DiaLab2/home sh scripts/build-core && echo && ~/DiaLab2/bin/h '{"cmd":"labquiet"}'

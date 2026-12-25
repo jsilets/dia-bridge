@@ -6,8 +6,8 @@
 #    turn, WindowTabUtilities._closeTabs closes the emptied carrier tab, so Dia updates the space's selection.
 # 3. closepanes: WindowTabUtilities._closeContentPanes closes the old sleeping pane (.preserve keeps the tab).
 # The tab keeps its id and its row. Prints each step.
-import json, subprocess, sys, time
-H = '/Users/josh/DiaLab2/bin/h'
+import json, subprocess, sys, time, os
+H = os.path.expanduser('~/DiaLab2/bin/h')
 def h(req):
     out = subprocess.run([H, json.dumps(req)], capture_output=True, text=True).stdout
     d = json.loads(out)
