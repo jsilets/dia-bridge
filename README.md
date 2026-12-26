@@ -1,12 +1,13 @@
 # dia-bridge
 
-dia-bridge lets Claude Code, Codex and any other MCP agent use your [Dia](https://www.diabrowser.com) browser. The agent works in your real tabs, in any space, in the background. Dia shows what the agent does on the tab itself.
+dia-bridge lets Claude Code, Codex and any other MCP agent use your [Dia](https://www.diabrowser.com) browser. Agents fill in forms, click through flows, take screenshots and move data from one site to another. They work in your real tabs, in any space, in the background. Dia shows what each agent does in the sidebar.
 
-https://github.com/user-attachments/assets/5073dcf6-2906-4b32-99a1-554f8390bdec
+https://github.com/user-attachments/assets/00f22767-347b-4bf5-8b4b-5bb555e5bdcd
 
 - **It works in the background.** Dia never comes to the front, and the cursor never moves. You keep working in Dia or in another app.
 - **It uses your own tabs, in any space.** The agent can read and act on a tab you already have open, also in a space you are not looking at. It puts the tab back when it is done.
-- **Dia shows the work.** While an agent works on a tab, Dia puts the tab in a group with the agent's name. A check mark shows when the agent is done. A sign-in page shows "Needs your password".
+- **Dia shows the work.** While an agent works on a tab, Dia puts the tab in a group with the agent's name, and the row says what the agent does, such as "Reading reddit.com". A check mark shows when the agent is done. A sign-in page shows "Needs your password".
+- **Several agents at once.** Each agent gets its own group, so Claude Code and Codex can work side by side.
 - **You stay in control.** The toolbar icon lists every tab an agent is using. Click **Take over** to go to the tab, also across spaces, or **Stop** to end the agent's work.
 
 ## Install
@@ -50,13 +51,15 @@ Update, uninstall, the CLI and what to do after a Dia update: [docs/install.md](
 
 Ask your agent:
 
-> Use Dia. Summarize the GitHub trending tab in a few lines. Then give me the top 3 stories from the Hacker News tab in my Second space.
+> Use Dia. Find the 3 most upvoted feature requests on r/ObsidianMD this month. Add each one to the ideas board in my open tab, with its votes, link and a short quote.
 
-The agent reads both tabs where they are. Your view does not change.
+The agent reads Reddit in tabs of its own, then fills in the form in your tab three times. You can keep using Dia.
 
-> Open the GitHub sign-in page in Dia so I can log in.
+> Use Dia. In my Second space, go through the signup flow at http://localhost:3000/signup with test data and tell me what breaks.
 
-The agent opens the page in its own group and marks it "Needs your password". It never types a password. Click the toolbar icon, then **Take over**.
+The agent clicks through each step and reports what it finds. At a password step it stops and marks the tab "Needs your password". dia-bridge does not let an agent type into a password field. Click the toolbar icon, then **Take over**.
+
+The video uses a small sample app on localhost for the ideas board and the signup flow.
 
 ## How it works
 
