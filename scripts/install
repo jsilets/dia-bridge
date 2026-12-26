@@ -40,7 +40,7 @@ if [ "$mcp" = 1 ]; then
     if codex mcp get dia-bridge >/dev/null 2>&1; then echo "Codex: already registered"
     else codex mcp add dia-bridge -- "$bun" "$here/server/mcp.ts"; fi
   fi
-  echo "Other clients: see \"Add the MCP server\" in the README."
+  echo "Other clients: see docs/install.md."
 fi
 
 step "Manifest"
