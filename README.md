@@ -2,7 +2,7 @@
 
 dia-bridge lets Claude Code, Codex and any other MCP agent use your [Dia](https://www.diabrowser.com) browser. The agent works in your real tabs, in any space, in the background. Dia shows what the agent does on the tab itself.
 
-HERO_VIDEO
+https://github.com/user-attachments/assets/5073dcf6-2906-4b32-99a1-554f8390bdec
 
 - **It works in the background.** Dia never comes to the front, and the cursor never moves. You keep working in Dia or in another app.
 - **It uses your own tabs, in any space.** The agent can read and act on a tab you already have open, also in a space you are not looking at. It puts the tab back when it is done.
