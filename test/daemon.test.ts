@@ -627,3 +627,19 @@ test("a new tab goes to the profile that owns its window, also a window the daem
     expect(emptyTabs.some(t => t.id === r.tabId)).toBe(false);
   } finally { host.stop(true); }
 });
+
+test("the toolbar list shows a tab that needs the user before the tabs that do not", async () => {
+  const busy = await callTool("tab_open", { url: "https://busy.test/" }, "claude-code");
+  pageAsks = "a password";
+  let needs: any;
+  try { needs = await callTool("tab_open", { url: "https://app.test/signup" }, "codex-mcp-client"); } finally { pageAsks = ""; }
+  try {
+    const listed = (await panel("list")).res.tabs;
+    const flags = listed.map((t: any) => t.needsYou);
+    expect(flags).toEqual([...flags].sort((a: boolean, b: boolean) => Number(b) - Number(a)));
+    expect(listed.findIndex((t: any) => t.tabId === needs.tabId)).toBeLessThan(listed.findIndex((t: any) => t.tabId === busy.tabId));
+  } finally {
+    await callTool("tab_close", { tabId: busy.tabId }, "claude-code");
+    await callTool("tab_close", { tabId: needs.tabId }, "codex-mcp-client");
+  }
+});
