@@ -644,7 +644,7 @@ export const TOOLS: Tool[] = [
       return { tabId: tab.id, title: done.title, url: done.url, groupId: g, ...(needsUser ? { needsUser } : {}) };
     } },
   { name: "space_tabs", description: "List the tabs of every Dia space (also spaces the user is not looking at) by Dia tab id and url. Titles only with titles=true, because they are the user's data.",
-    input: { space: str("Only this space, such as GridLink"), query: str("Only tabs whose url or title contains this text"), titles: bool("Include titles") },
+    input: { space: str("Only this space, such as Work"), query: str("Only tabs whose url or title contains this text"), titles: bool("Include titles") },
     async run(_ctx, a) {
       const q = (a.query ?? "").toLowerCase();
       return (await spaceTabs(a.space, true)).map((s: any) => ({ space: s.space, userIsHere: s.shown,
@@ -653,7 +653,7 @@ export const TOOLS: Tool[] = [
         .filter((s: any) => !q || s.tabs.length);
     } },
   { name: "open_in_space", description: "Get a tabId for a Dia tab in any space, without switching the user's space or bringing Dia forward. diaTabId (from space_tabs): the user's own tab, loaded in place. space and url: a new tab in that space, in the agent's group, where the user can see it. Add background for the hidden agent window instead.",
-    input: { diaTabId: str("Dia tab id from space_tabs"), space: str("Space name, such as GridLink"), url: str("URL to open in that space"), background: bool("Open the URL in the hidden agent window, not in the space's sidebar") },
+    input: { diaTabId: str("Dia tab id from space_tabs"), space: str("Space name, such as Work"), url: str("URL to open in that space"), background: bool("Open the URL in the hidden agent window, not in the space's sidebar") },
     run: (ctx, a) => openInSpace(ctx, a) },
   { name: "debug_call_on", description: "Debug only: run one tabs/tabGroups/windows API call on one extension connection, by index from status.profiles.",
     input: { index: num("Connection index"), path: str("API path such as tabs.create"), args: { type: "array", description: "Arguments" } }, required: ["index", "path"],
