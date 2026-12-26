@@ -2881,6 +2881,23 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         if (wasHidden && [req[@"unhide"] boolValue]) [NSApp unhideWithoutActivation];
         return reply(@{ @"hidden": hid, @"appWasHidden": @(wasHidden) }, nil);
     }
+    // Lab only: show the lab windows again, for a recording. The lab hides them from launch.
+    // Pick the windows while the lab is still quiet: the legacy search in DPAgentWindow would
+    // otherwise take a hidden lab window for the agent window.
+    if ([cmd isEqualToString:@"labshow"]) {
+        if (!DPIsLab()) return reply(nil, @"labshow works only in the lab Dia");
+        NSString *saved = DPSavedAgentID();
+        NSMutableArray<NSWindow *> *pick = [NSMutableArray array];
+        for (NSWindow *w in NSApp.windows) if (DPIsKind(w, DPDiaWindow) && !(saved && [w.identifier isEqual:saved])) [pick addObject:w];
+        for (NSWindow *w in pick) if (w == objc_getAssociatedObject(NSApp, DPAgentWindowKey)) objc_setAssociatedObject(NSApp, DPAgentWindowKey, nil, OBJC_ASSOCIATION_RETAIN);
+        DPLabQuiet = NO;
+        NSMutableArray *shown = [NSMutableArray array];
+        for (NSWindow *w in pick) {
+            w.alphaValue = 1; w.ignoresMouseEvents = NO; w.excludedFromWindowsMenu = NO;
+            [w orderFrontRegardless]; [shown addObject:@(w.windowNumber)];
+        }
+        return reply(@{ @"shown": shown }, nil);
+    }
     // Diagnostic: the Swift fields and ivars of the scripting tab, space and window objects for a tab id.
     if ([cmd isEqualToString:@"scriptfields"]) {
         id sw = nil, p = nil, t = nil;
