@@ -540,7 +540,9 @@ export async function panelList(ctx: Ctx) {
       needsYou: !!need, hidden: rec.mode === "hidden", space: rec.space ?? "",
     };
   }));
-  return { stopped: !!state.stopped, tabs: rows.filter(Boolean) };
+  // A tab that needs the user comes first: it is the one the user must act on.
+  const tabs = rows.filter(Boolean).sort((a, b) => Number(b!.needsYou) - Number(a!.needsYou));
+  return { stopped: !!state.stopped, tabs };
 }
 
 // A tab in the hidden agent window lives only in that window. Its page moves into a new tab at the end of
