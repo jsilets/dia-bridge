@@ -56,6 +56,7 @@ let noViewport = false; // true: the tab is in a space the user is not looking a
 let focusedField = "email|email|email"; // type|autocomplete|name of the focused field
 function cdpCall(tabId: number, method: string, params: any) {
   cdpLog.push({ tabId, method, params });
+  if (method === "Network.getResponseBody") return { body: '{"error":"vendor exists"}', base64Encoded: false };
   const setsTitle = method === "Runtime.evaluate" ? /document\.title = ("(?:[^"\\]|\\.)*")/.exec(params.expression) : null;
   if (setsTitle) { const t = tabs.find(t => t.id === tabId)!; const old = t.title; t.title = JSON.parse(setsTitle[1]); return { result: { value: old } }; }
   if (method === "Runtime.evaluate" && params.expression.includes("input[type=password]")) return { result: { value: pageAsks } };
@@ -96,7 +97,7 @@ beforeAll(async () => {
     else emptyProfile.send(JSON.stringify({ id, ok: false, err: `No tab with id: ${JSON.stringify(arg?.[1]?.[0] ?? arg)}.` }));
   };
   await new Promise(r => (emptyProfile.onopen = r));
-  emptyProfile.send(JSON.stringify({ event: "hello", version: "1.0.0", id: "fakeid" }));
+  emptyProfile.send(JSON.stringify({ event: "hello", version: "1.4.0", id: "fakeid" }));
   await Bun.sleep(50);
   ext = new WebSocket(`ws://127.0.0.1:${PORT}/ws`, { headers: { Origin: "chrome-extension://fakeid" } } as any);
   ext.onmessage = e => {
@@ -112,7 +113,7 @@ beforeAll(async () => {
     } catch (err: any) { ext.send(JSON.stringify({ id, ok: false, err: err.message })); }
   };
   await new Promise(r => (ext.onopen = r));
-  ext.send(JSON.stringify({ event: "hello", version: "1.0.0", id: "fakeid" }));
+  ext.send(JSON.stringify({ event: "hello", version: "1.4.0", id: "fakeid" }));
   await Bun.sleep(100);
 });
 
@@ -153,6 +154,51 @@ test("type focuses the ref and inserts the text", async () => {
   expect(cdpLog[0].params.backendNodeId).toBe(41);
   expect(cdpLog[2].params.text).toBe("maria@northwind.test");
   expect((await callTool("status")).lines[2].line).toBe('Typing in "Email"');
+});
+
+const pageEvent = (tabId: number, method: string, params: any) => ext.send(JSON.stringify({ event: "cdp", tabId, method, params }));
+
+test("read_network lists the requests of a tab, without request headers or bodies", async () => {
+  await callTool("snapshot", { tabId: 2 });
+  await callTool("read_network", { tabId: 2, clear: true });
+  pageEvent(2, "Network.requestWillBeSent", { requestId: "r1", timestamp: 10, type: "Fetch", request: { url: "https://form.test/api/vendors", method: "POST", headers: { Cookie: "sid=secret" }, postData: "password=hunter2" } });
+  pageEvent(2, "Network.responseReceived", { requestId: "r1", type: "Fetch", response: { status: 500, mimeType: "application/json" } });
+  pageEvent(2, "Network.loadingFinished", { requestId: "r1", timestamp: 10.25, encodedDataLength: 321 });
+  pageEvent(2, "Network.requestWillBeSent", { requestId: "r2", timestamp: 11, type: "Image", request: { url: "https://cdn.test/logo.png", method: "GET" } });
+  pageEvent(2, "Network.loadingFailed", { requestId: "r2", timestamp: 11.5, errorText: "net::ERR_NAME_NOT_RESOLVED" });
+  pageEvent(1, "Network.requestWillBeSent", { requestId: "u1", timestamp: 12, request: { url: "https://doc.test/private", method: "GET" } });  // the user's tab: no agent works on it
+  await Bun.sleep(50);
+  const all = await callTool("read_network", { tabId: 2 });
+  expect(all).toEqual({ total: 2, requests: [
+    { id: "r1", method: "POST", url: "https://form.test/api/vendors", type: "Fetch", status: 500, mime: "application/json", ms: 250, bytes: 321 },
+    { id: "r2", method: "GET", url: "https://cdn.test/logo.png", type: "Image", failed: "net::ERR_NAME_NOT_RESOLVED", ms: 500 },
+  ] });
+  expect(JSON.stringify(all)).not.toMatch(/secret|hunter2/);
+  expect((await callTool("read_network", { tabId: 2, filter: "cdn.test" })).requests.map((r: any) => r.id)).toEqual(["r2"]);
+  const one = await callTool("read_network", { tabId: 2, requestId: "r1" });
+  expect(one).toMatchObject({ id: "r1", status: 500, body: '{"error":"vendor exists"}' });
+  expect((await callTool("read_network", { tabId: 2, failedOnly: true, clear: true })).total).toBe(2);
+  expect((await callTool("read_network", { tabId: 2 })).total).toBe(0);
+});
+
+test("read_console turns the console on at the first call only, and lists messages and errors", async () => {
+  await callTool("snapshot", { tabId: 2 });
+  expect(cdpLog.some(c => c.method === "Runtime.enable")).toBe(false);
+  cdpLog.length = 0;
+  expect(await callTool("read_console", { tabId: 2 })).toEqual({ total: 0, messages: [] });
+  expect(cdpLog.filter(c => c.method === "Runtime.enable").length).toBe(1);
+  pageEvent(2, "Runtime.consoleAPICalled", { type: "log", args: [{ type: "string", value: "saved" }, { type: "number", value: 3 }, { type: "object", description: "Object" }], stackTrace: { callFrames: [{ url: "https://form.test/app.js", lineNumber: 41 }] } });
+  pageEvent(2, "Runtime.exceptionThrown", { exceptionDetails: { text: "Uncaught", lineNumber: 6, url: "https://form.test/app.js", exception: { description: "TypeError: x is undefined" } } });
+  pageEvent(2, "Log.entryAdded", { entry: { level: "error", text: "Failed to load resource: 500", url: "https://form.test/api/vendors" } });
+  await Bun.sleep(50);
+  expect((await callTool("read_console", { tabId: 2 })).messages).toEqual([
+    { level: "log", text: "saved 3 Object", url: "https://form.test/app.js", line: 42 },
+    { level: "exception", text: "TypeError: x is undefined", url: "https://form.test/app.js", line: 7 },
+    { level: "error", text: "Failed to load resource: 500", url: "https://form.test/api/vendors" },
+  ]);
+  expect((await callTool("read_console", { tabId: 2, errorsOnly: true, clear: true })).total).toBe(2);
+  expect(cdpLog.filter(c => c.method === "Runtime.enable").length).toBe(1);
+  expect((await callTool("read_console", { tabId: 2 })).total).toBe(0);
 });
 
 test("an agent cannot type into a password field", async () => {

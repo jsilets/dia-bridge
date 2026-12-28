@@ -57,6 +57,8 @@ Ask your agent:
 
 > Use Dia. In the deploy dashboard, add the production variable CHECKOUT_V2=true and save.
 
+> Use Dia. Test the signup flow on localhost:3000. If a step fails, tell me which request failed and what the console says.
+
 > Use Dia. In my Personal space, start a return for order A-482913.
 
 ![Three close-ups. Left: agents at work in your space. Middle: a tab in the Personal space that needs your password. Right: the store listing, saved, with a check mark on its tab.](https://github.com/user-attachments/assets/98321e7e-f1be-4697-a1f0-2d86401bac83)
