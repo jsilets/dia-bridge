@@ -2892,9 +2892,13 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
         for (NSWindow *w in pick) if (w == objc_getAssociatedObject(NSApp, DPAgentWindowKey)) objc_setAssociatedObject(NSApp, DPAgentWindowKey, nil, OBJC_ASSOCIATION_RETAIN);
         DPLabQuiet = NO;
         NSMutableArray *shown = [NSMutableArray array];
+        // offscreen: put the window left of the display, so screen captures work while nothing shows on screen.
+        BOOL offscreen = [req[@"offscreen"] boolValue];
         for (NSWindow *w in pick) {
+            if (offscreen) [w setFrame:NSMakeRect(-3000, 40, 890, 1040) display:YES];
             w.alphaValue = 1; w.ignoresMouseEvents = NO; w.excludedFromWindowsMenu = NO;
-            [w orderFrontRegardless]; [shown addObject:@(w.windowNumber)];
+            if (offscreen) [w orderBack:nil]; else [w orderFrontRegardless];
+            [shown addObject:@{ @"window": @(w.windowNumber), @"frame": NSStringFromRect(w.frame) }];
         }
         return reply(@{ @"shown": shown }, nil);
     }

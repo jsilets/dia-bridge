@@ -692,3 +692,18 @@ test("snapshot of a page that asks for a password tells the agent, and keeps the
   expect(await callTool("wait_for_user", { tabId, timeoutSec: 10 }, "claude-code")).toBe("the user is done; continue");
   await callTool("tab_close", { tabId }, "claude-code");
 });
+
+test("handoff on a tab with a code step marks that tab and opens no card", async () => {
+  const { tabId } = await callTool("tab_open", { url: "https://cloud.test/verify" }, "codex-mcp-client");
+  const before = tabs.length;
+  pageAsks = "a one-time code";
+  try {
+    const r = await callTool("handoff", { tabId, message: "Enter the 6-digit code." }, "codex-mcp-client");
+    expect(r.needsUser).toContain("The page asks for a one-time code");
+    expect(r.token).toBeUndefined();
+    expect(tabs.length).toBe(before);
+    expect((await callTool("status")).lines[tabId].line).toBe("Needs your one-time code");
+  } finally { pageAsks = ""; }
+  expect(await callTool("wait_for_user", { tabId, timeoutSec: 10 }, "codex-mcp-client")).toBe("the user is done; continue");
+  await callTool("tab_close", { tabId }, "codex-mcp-client");
+});

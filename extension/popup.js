@@ -39,6 +39,22 @@ function row(t) {
   return li;
 }
 
+// With work in a space the user is not looking at, the list shows a heading for each space.
+// The order stays as the daemon sends it, so a space with a tab that needs the user comes first.
+function grouped(tabs) {
+  if (tabs.every(t => t.here !== false)) return tabs.map(row);
+  const order = [];
+  for (const t of tabs) if (!order.includes(t.space)) order.push(t.space);
+  return order.flatMap(space => {
+    const these = tabs.filter(t => t.space === space);
+    const head = document.createElement('li');
+    head.className = 'space';
+    head.textContent = space || 'Another space';
+    if (these[0].here !== false) { const s = document.createElement('span'); s.textContent = 'You are here'; head.append(s); }
+    return [head, ...these.map(row)];
+  });
+}
+
 // A page with no favicon shows the first letter of its host.
 function letter(host) {
   const d = document.createElement('div');
@@ -80,7 +96,7 @@ async function refresh() {
   const drawn = JSON.stringify([tabs, busy, [...errors]]);
   if (drawn === lastDrawn) return;
   lastDrawn = drawn;
-  list.replaceChildren(...tabs.map(row));
+  list.replaceChildren(...grouped(tabs));
 }
 let lastDrawn = '';
 

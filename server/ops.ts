@@ -539,14 +539,23 @@ async function openInSpace(ctx: Ctx, a: any) {
 // every agent call on that tab fails with a message that tells the agent to ask the user.
 
 export async function panelList(ctx: Ctx) {
+  // The space of each tab, so the list can show the work in spaces the user is not looking at.
+  const spaces: any[] = await hostAvailable() ? await spaceTabs().catch(() => []) : [];
+  const spaceOf = async (tabId: number, rec: any): Promise<{ space: string; here: boolean }> => {
+    if (rec.mode === "hidden") return { space: rec.space ?? "", here: false };
+    const dia: any = spaces.length ? await hostCall("diatab", { chromeTabId: tabId }).catch(() => null) : null;
+    const s = dia && spaces.find(sp => sp.tabs.some((t: any) => t.id === dia.tab));
+    return { space: s?.space ?? rec.space ?? "", here: s ? !!s.shown : true };
+  };
   const rows = await Promise.all([...state.work.entries()].map(async ([tabId, rec]) => {
     const tab = await getTab(ctx, tabId).catch(() => null);
     if (!tab) return null;
     const need = state.needs.get(tabId);
+    const where = await spaceOf(tabId, rec);
     return {
       tabId, agent: agentLabel(rec.agent), title: tab.title || hostOf(tab.url), host: hostOf(tab.url), favIconUrl: tab.favIconUrl ?? "",
       line: need ? `Needs your ${need.reason.replace(/^an? /, "")}` : state.lines.get(tabId)?.text ?? "",
-      needsYou: !!need, hidden: rec.mode === "hidden", space: rec.space ?? "",
+      needsYou: !!need, hidden: rec.mode === "hidden", space: where.space, here: where.here,
     };
   }));
   // A tab that needs the user comes first: it is the one the user must act on.
@@ -822,6 +831,11 @@ export const TOOLS: Tool[] = [
   { name: "handoff", description: "Ask the user to do a step only they can do (CAPTCHA, 2FA, sign-in, a payment). Shows a card in Dia and a notification. Then call handoff_wait.",
     input: { message: str("What the user must do, in one or two short sentences"), tabId: num("The tab where they must do it") }, required: ["message"],
     async run(ctx, a) {
+      // A page that dia-bridge can read as a sign-in or code step gets the mark on its own tab, not a card.
+      if (a.tabId != null && state.work.has(a.tabId)) {
+        const needsUser = await checkNeeds(ctx, a.tabId);
+        if (needsUser) return { needsUser };
+      }
       const token = crypto.randomUUID();
       state.handoffs.set(token, { message: String(a.message), done: false, tabId: a.tabId, created: Date.now() });
       const card = await call(ctx, "tabs.create", { url: `http://127.0.0.1:${EXT_PORT}/handoff/${token}`, active: false });
