@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
-// dia-bridge CLI. Every MCP tool is also a command:  dia-bridge <tool> [--key value ...]
-//   dia-bridge tabs_list --query github
-//   dia-bridge snapshot --tabId 123
-//   dia-bridge type --tabId 123 --ref e4 --text "hello" --submit
+// dia-browser-use CLI. Every MCP tool is also a command:  dia-browser-use <tool> [--key value ...]
+//   dia-browser-use tabs_list --query github
+//   dia-browser-use snapshot --tabId 123
+//   dia-browser-use type --tabId 123 --ref e4 --text "hello" --submit
 // Extra commands: daemon (run it in the foreground), resume (let agents run again after you clicked OK on the debug bar), tools.
 import { callTool } from "./client";
 import { TOOLS } from "./ops";
@@ -26,7 +26,7 @@ function parseArgs(list: string[], schema: Record<string, any>) {
 }
 
 function usage() {
-  console.log("usage: dia-bridge <tool> [--key value ...]\n\ntools:");
+  console.log("usage: dia-browser-use <tool> [--key value ...]\n\ntools:");
   for (const t of TOOLS) console.log(`  ${t.name.padEnd(14)} ${t.description}`);
   console.log("\n  doctor         check every part of the install, with a fix for each failure\n  daemon         run the daemon in the foreground\n  resume         let agents run again after you clicked OK on Dia's debug bar");
 }
@@ -38,7 +38,7 @@ else {
   const tool = TOOLS.find(t => t.name === cmd);
   if (!tool && cmd !== "resume") { console.error(`unknown command ${cmd}`); usage(); process.exit(2); }
   try {
-    const res = await callTool(cmd, tool ? parseArgs(rest, tool.input) : {}, process.env.DIA_BRIDGE_AGENT || "cli");
+    const res = await callTool(cmd, tool ? parseArgs(rest, tool.input) : {}, process.env.DIA_BROWSER_USE_AGENT || "cli");
     console.log(typeof res === "string" ? res : JSON.stringify(res, null, 2));
   } catch (e: any) { console.error(e?.message ?? String(e)); process.exit(1); }
 }

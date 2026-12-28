@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds core/Core.m into a dylib in ~/Library/Application Support/dia-bridge/core.
+# Builds core/Core.m into a dylib in ~/Library/Application Support/dia-browser-use/core.
 # It skips the build when Core.m and the DiaTweaks headers did not change since the newest dylib.
 # By default it tells AgentHost, inside Dia, to load the new core now (no relaunch). The old core's
 # timers keep running until the next relaunch, so use this for quick tests.
@@ -11,7 +11,7 @@ reload=1; force=0
 for a in "$@"; do case "$a" in --no-reload) reload=0 ;; --force) force=1 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
 support="$HOME/Library/Application Support"
 src=$(cat "$support/DiaPatches/source-dir")/src/dylib
-out="$support/dia-bridge/core"
+out="$support/dia-browser-use/core"
 mkdir -p "$out" && chmod 700 "$out"
 stamp=$( (cat "$here/core/Core.m"; find "$src" -name '*.h' -type f | sort | xargs cat) | shasum -a 256 | cut -c1-16)
 newest=$(ls -t "$out"/core-*.dylib 2>/dev/null | head -1 || true)
@@ -30,7 +30,7 @@ codesign -f -s - "$lib" 2>/dev/null
 echo "$stamp $(basename "$lib")" > "$out/core.stamp"
 ls -t "$out"/core-*.dylib | tail -n +4 | xargs rm -f   # keep the 3 newest
 echo "built $(basename "$lib")"
-sock="$support/dia-bridge/host.sock"
+sock="$support/dia-browser-use/host.sock"
 if [ "$reload" = 1 ]; then
   [ -S "$sock" ] && printf '{"cmd":"reload"}\n' | nc -U -w 5 "$sock" || echo "Dia is not running: it loads the core at launch"
 fi

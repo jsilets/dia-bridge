@@ -6,19 +6,19 @@ import { callTool } from "./client";
 import { TOOLS } from "./ops";
 
 const server = new Server(
-  { name: "dia-bridge", version: "0.1.0" },
+  { name: "dia-browser-use", version: "0.1.0" },
   {
     capabilities: { tools: {} },
     instructions:
-      "dia-bridge controls the user's Dia browser in the background. Open your own tabs with tab_open. " +
+      "dia-browser-use controls the user's Dia browser in the background. Open your own tabs with tab_open. " +
       "To use a tab the user already has, call work_on_tab first, and call finish when you are done. " +
       "Read pages with snapshot and act with click and type by ref. Never bring Dia to the front. " +
-      "If a tool says the user stopped agents, stop and tell the user. When a tool returns needsUser (a password, a code, a CAPTCHA or card details), tell the user and call wait_for_user. Call handoff only for a step that needs the user and that dia-bridge did not detect.",
+      "If a tool says the user stopped agents, stop and tell the user. When a tool returns needsUser (a password, a code, a CAPTCHA or card details), tell the user and call wait_for_user. Call handoff only for a step that needs the user and that dia-browser-use did not detect.",
   },
 );
 
-// The agent's name labels its tab group ("Claude"). DIA_BRIDGE_AGENT overrides the client's own name.
-const agentName = () => process.env.DIA_BRIDGE_AGENT || server.getClientVersion()?.name || "agent";
+// The agent's name labels its tab group ("Claude"). DIA_BROWSER_USE_AGENT overrides the client's own name.
+const agentName = () => process.env.DIA_BROWSER_USE_AGENT || server.getClientVersion()?.name || "agent";
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: TOOLS.map(t => ({ name: t.name, description: t.description, inputSchema: { type: "object", properties: t.input, required: t.required ?? [] } })),

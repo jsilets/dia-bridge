@@ -1,5 +1,5 @@
-// dia-bridge daemon: one process for every agent on this Mac.
-//  - ws://127.0.0.1:8765/ws      the dia-bridge extension connects here (chrome-extension:// origins only)
+// dia-browser-use daemon: one process for every agent on this Mac.
+//  - ws://127.0.0.1:8765/ws      the dia-browser-use extension connects here (chrome-extension:// origins only)
 //  - http://127.0.0.1:8765/handoff/<token>   the "needs you" card a handoff opens in Dia
 //  - <support>/daemon.sock       MCP servers and the CLI send tool calls here (mode 0600)
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
@@ -100,7 +100,7 @@ async function preferred(cs: Conn[]): Promise<Conn> {
 
 async function route(cmd: string, arg: any, timeoutMs: number): Promise<any> {
   const cs = newest();
-  if (!cs.length) throw new Error("The dia-bridge extension is not connected. Is Dia open, and is the extension loaded?");
+  if (!cs.length) throw new Error("The dia-browser-use extension is not connected. Is Dia open, and is the extension loaded?");
   const path = cmd === "call" ? (arg as [string, any[]])[0] : "";
   if (cs.length === 1) { const res = await send(cs[0], cmd, arg, timeoutMs); learn(cs[0], path, res); return res; }
   const q = cmd === "call" ? (arg as [string, any[]])[1]?.[0] : undefined;
@@ -177,7 +177,7 @@ Bun.serve({
       if (m[2] && req.method === "POST") { h.done = true; return Response.redirect(`/handoff/${m[1]}`, 303); }
       return new Response(handoffPage(m[1], h), { headers: { "content-type": "text/html; charset=utf-8" } });
     }
-    return new Response("dia-bridge", { status: 404 });
+    return new Response("dia-browser-use", { status: 404 });
   },
   websocket: {
     open(ws) { const c: Conn = { ws, version: "0", id: "" }; (ws as any).conn = c; conns.add(c); },
@@ -293,4 +293,4 @@ async function handle(req: any): Promise<{ ok: boolean; res?: any; err?: string 
   catch (e: any) { return { ok: false, err: e?.message ?? String(e) }; }
 }
 
-console.log(`dia-bridge daemon ${process.pid}: ws://127.0.0.1:${EXT_PORT}/ws, ${DAEMON_SOCK}`);
+console.log(`dia-browser-use daemon ${process.pid}: ws://127.0.0.1:${EXT_PORT}/ws, ${DAEMON_SOCK}`);

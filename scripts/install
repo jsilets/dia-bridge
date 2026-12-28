@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs or updates every part of dia-bridge, then runs dia-bridge doctor. Run it again after a git
+# Installs or updates every part of dia-browser-use, then runs dia-browser-use doctor. Run it again after a git
 # pull or a Dia update: it changes only what differs.
 #   --relaunch  quit Dia and open it again in the background when Dia must load a new part
 #   --no-mcp    do not register the MCP server with Claude Code and Codex
@@ -9,36 +9,48 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 relaunch=0; mcp=1
 for a in "$@"; do case "$a" in --relaunch) relaunch=1 ;; --no-mcp) mcp=0 ;; *) echo "unknown option $a" >&2; exit 2 ;; esac; done
 support="$HOME/Library/Application Support"
-fail() { echo "dia-bridge install: $*" >&2; exit 1; }
+fail() { echo "dia-browser-use install: $*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
 
-[ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] || fail "dia-bridge needs macOS on Apple silicon."
+[ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ] || fail "dia-browser-use needs macOS on Apple silicon."
 bun=$(command -v bun) || fail "Install Bun first: https://bun.sh"
 [ -d /Applications/Dia.app ] || fail "Install Dia in /Applications first: https://www.diabrowser.com"
 [ -x "$support/DiaPatches/bin/diatweaks" ] || fail "Install DiaTweaks first, from source at a commit you reviewed: https://github.com/JaceThings/DiaTweaks"
+
+# This project had the name dia-bridge before. An install with the old name moves to the new name.
+if [ -d "$support/dia-bridge" ] || [ -f "$HOME/Library/LaunchAgents/co.dia-bridge.daemon.plist" ]; then
+  step "Move the install from the old name, dia-bridge"
+  launchctl bootout "gui/$(id -u)/co.dia-bridge.daemon" 2>/dev/null || true
+  rm -f "$HOME/Library/LaunchAgents/co.dia-bridge.daemon.plist"
+  if [ -d "$support/dia-bridge" ] && [ ! -e "$support/dia-browser-use" ]; then mv "$support/dia-bridge" "$support/dia-browser-use"; fi
+  if [ "$mcp" = 1 ]; then
+    if command -v claude >/dev/null && claude mcp get dia-bridge 2>/dev/null | grep -q "$here/server/mcp.ts"; then claude mcp remove --scope user dia-bridge; fi
+    if command -v codex >/dev/null && codex mcp get dia-bridge 2>/dev/null | grep -q "$here/server/mcp.ts"; then codex mcp remove dia-bridge; fi
+  fi
+fi
 
 step "Packages"
 cd "$here" && "$bun" install --frozen-lockfile
 
 step "Parts inside Dia: AgentHost tweak, extension, core"
-before=$(printf '{"cmd":"ping"}\n' | nc -U -w 3 "$support/dia-bridge/host.sock" 2>/dev/null || true)
+before=$(printf '{"cmd":"ping"}\n' | nc -U -w 3 "$support/dia-browser-use/host.sock" 2>/dev/null || true)
 tweak=$(sh "$here/scripts/install-tweak"); echo "$tweak"
 sh "$here/scripts/build-core" --no-reload
 PATH=/usr/bin:$PATH "$support/DiaPatches/bin/diatweaks" list | grep -q '^on  *agentHost' || PATH=/usr/bin:$PATH "$support/DiaPatches/bin/diatweaks" enable agentHost
 
-step "Daemon (launchd job co.dia-bridge.daemon)"
+step "Daemon (launchd job co.dia-browser-use.daemon)"
 sh "$here/scripts/install-launchd"
 
 if [ "$mcp" = 1 ]; then
   step "MCP server"
   # Each client gets the server only when it has none. An entry that points at another copy stays: doctor flags it.
   if command -v claude >/dev/null; then
-    if claude mcp get dia-bridge >/dev/null 2>&1; then echo "Claude Code: already registered"
-    else claude mcp add --scope user dia-bridge -- "$bun" "$here/server/mcp.ts"; fi
+    if claude mcp get dia-browser-use >/dev/null 2>&1; then echo "Claude Code: already registered"
+    else claude mcp add --scope user dia-browser-use -- "$bun" "$here/server/mcp.ts"; fi
   fi
   if command -v codex >/dev/null; then
-    if codex mcp get dia-bridge >/dev/null 2>&1; then echo "Codex: already registered"
-    else codex mcp add dia-bridge -- "$bun" "$here/server/mcp.ts"; fi
+    if codex mcp get dia-browser-use >/dev/null 2>&1; then echo "Codex: already registered"
+    else codex mcp add dia-browser-use -- "$bun" "$here/server/mcp.ts"; fi
   fi
   echo "Other clients: see docs/install.md."
 fi
@@ -47,7 +59,7 @@ step "Manifest"
 "$bun" "$here/server/doctor.ts" write-manifest
 
 # Dia loads the tweak, the extension and the core at launch. A relaunch is due when any of them changed.
-newest=$(ls -t "$support/dia-bridge/core"/core-*.dylib | head -1); newest=$(basename "$newest")
+newest=$(ls -t "$support/dia-browser-use/core"/core-*.dylib | head -1); newest=$(basename "$newest")
 case "$before" in *"$newest"*) core_new=0 ;; "") core_new=0 ;; *) core_new=1 ;; esac
 case "$tweak" in *relaunch*) parts_new=1 ;; *) parts_new=0 ;; esac
 if pgrep -xq Dia && { [ "$core_new" = 1 ] || [ "$parts_new" = 1 ]; }; then

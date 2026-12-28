@@ -1,11 +1,11 @@
 {
-  "name": "dia-bridge",
+  "name": "dia-browser-use",
   "version": "0.1.0",
   "description": "Let local agents control the Dia browser in the background.",
   "type": "module",
   "license": "MIT",
   "bin": {
-    "dia-bridge": "server/cli.ts"
+    "dia-browser-use": "server/cli.ts"
   },
   "scripts": {
     "daemon": "bun server/daemon.ts",

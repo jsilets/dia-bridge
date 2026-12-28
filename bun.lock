@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "dia-bridge",
+      "name": "dia-browser-use",
       "dependencies": {
         "@modelcontextprotocol/sdk": "^1.32.3",
       },

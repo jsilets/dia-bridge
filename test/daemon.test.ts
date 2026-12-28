@@ -6,8 +6,8 @@ import { join } from "node:path";
 
 const home = mkdtempSync(join(tmpdir(), "dbt-"));
 const PORT = 18765;
-process.env.DIA_BRIDGE_HOME = home;
-process.env.DIA_BRIDGE_PORT = String(PORT);
+process.env.DIA_BROWSER_USE_HOME = home;
+process.env.DIA_BROWSER_USE_PORT = String(PORT);
 const { callTool } = await import("../server/client");
 
 // ---- a fake Dia: tabs, groups, and a page with one button and one text box ----
@@ -82,7 +82,7 @@ beforeAll(async () => {
     const path = cmd === "call" ? arg[0] : cmd;
     emptyCalls.push(path);
     const empty: Record<string, any> = { "tabs.query": [], "tabGroups.query": [], "windows.getAll": [{ id: 77, focused: false }] };
-    // This profile has one window, 77, with no tabs until the bridge makes one there.
+    // This profile has one window, 77, with no tabs until the daemon makes one there.
     const a = arg?.[1]?.[0];
     const mine = typeof a === "number" ? emptyTabs.find(t => t.id === a) : undefined;
     if (path === "tabs.create" && a?.windowId === 77) { const t = { id: 900 + emptyTabs.length, title: a.url, url: a.url, groupId: -1, index: 0, windowId: 77, active: true, status: "complete" }; emptyTabs.push(t); emptyProfile.send(JSON.stringify({ id, ok: true, res: t })); return; }
@@ -275,7 +275,7 @@ test("work_on_tab on a tab already in an agent group keeps it there", async () =
   expect(tabs.find(t => t.id === tabId)!.groupId).toBe(groupId);
 });
 
-// ---- a fake AgentHost: records the core commands the bridge sends for a tab's row ----
+// ---- a fake AgentHost: records the core commands the daemon sends for a tab's row ----
 // Started last, so the tests above run without AgentHost, as before.
 const hostCalls: any[] = [];
 function startFakeHost(store?: (req: any) => any) {

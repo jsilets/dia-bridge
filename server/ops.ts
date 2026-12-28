@@ -1,4 +1,4 @@
-// Every tool dia-bridge offers. The daemon runs these; the MCP server and the CLI only forward to it.
+// Every tool dia-browser-use offers. The daemon runs these; the MCP server and the CLI only forward to it.
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { hostAvailable, hostCall } from "./agenthost";
@@ -43,7 +43,7 @@ const AGENT_NAMES = new Set(["Claude", "Codex", "Gemini", "Cursor", "GPT"]);
 
 // ---------- the line under the tab title ----------
 // Each action sets one short line for its tab: the agent's own words when it passes `intent`,
-// or a line dia-bridge writes from the action itself. Dia shows it under the tab's title.
+// or a line dia-browser-use writes from the action itself. Dia shows it under the tab's title.
 function setLine(ctx: Ctx, tabId: number, text: string) {
   if (state.needs.has(tabId) && !text.startsWith("Needs")) return; // the user's step stays on show until it is done
   const line = text.replace(/\s+/g, " ").trim().slice(0, 80);
@@ -144,7 +144,7 @@ const intent = { type: "string", description: "Optional: what you are doing, in 
 const groupColor = (agent: string) => COLORS[agentLabel(agent).toLowerCase()] ?? "grey";
 
 // ---------- needs you ----------
-// dia-bridge decides when a tab needs the user, not the agent. After each action it checks the page
+// dia-browser-use decides when a tab needs the user, not the agent. After each action it checks the page
 // for a step only the user may do. The tab's line then says what the user must do, macOS shows a
 // notification, and every action on the tab stops until the step is gone.
 const BLOCKER_JS = `(() => {
@@ -178,7 +178,7 @@ async function checkNeeds(ctx: Ctx, tabId: number): Promise<string | undefined> 
   setLine(ctx, tabId, `Needs your ${reason.replace(/^an? /, "")}`);
   waitingRow(ctx, tabId, state.lines.get(tabId)!.text);
   const note = `${agentLabel(ctx.agent)} needs you: the page asks for ${reason}.`;
-  Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-bridge"`]);
+  Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-browser-use"`]);
   watchNeeds(ctx, tabId);
   return needsMessage(tabId);
 }
@@ -225,7 +225,7 @@ function refuseIfTaken(tabId: number) {
 
 async function cdp(ctx: Ctx, tabId: number, method: string, params: object = {}) {
   refuseIfTaken(tabId);
-  if (state.stopped) throw new Error("Stopped: the user clicked OK on Dia's debug bar. Do not retry. Ask the user to run `dia-bridge resume` if they want agents back.");
+  if (state.stopped) throw new Error("Stopped: the user clicked OK on Dia's debug bar. Do not retry. Ask the user to run `dia-browser-use resume` if they want agents back.");
   if (!state.attached.has(tabId)) {
     await ctx.ext.call("attach", tabId);
     state.attached.add(tabId);
@@ -506,7 +506,7 @@ async function wakeNative(ctx: Ctx, space: any, diaTab: any) {
 // A new tab in a space the user does not see: Dia's own background tab, at the end of the space's Recents.
 async function newTabNative(ctx: Ctx, space: any, url: string) {
   const forTab = space.tabs.find((t: any) => !t.pinned && !t.favorite)?.id ?? space.tabs[0]?.id;
-  if (!forTab) throw new Error(`${space.space} has no tab, so dia-bridge cannot find its tab store; open a tab there once`);
+  if (!forTab) throw new Error(`${space.space} has no tab, so dia-browser-use cannot find its tab store; open a tab there once`);
   const made: any = await hostCall("bgtab", { window: space.window, forTab, space: space.space, url, index: space.tabs.length });
   const loaded = await loadedPane(ctx, space.window, forTab, made.tab);
   await hostCall("flushtabs", { window: space.window, forTab }).catch(() => {});
@@ -565,7 +565,7 @@ async function openInSpace(ctx: Ctx, a: any) {
 }
 
 // ---------- the toolbar list: the user takes a tab back ----------
-// The list in the dia-bridge toolbar icon shows every tab an agent holds. "Take over" gives the tab to the
+// The list in the dia-browser-use toolbar icon shows every tab an agent holds. "Take over" gives the tab to the
 // user and shows it. "Stop" ends the agent's work on the tab and leaves the tab where it is. After either,
 // every agent call on that tab fails with a message that tells the agent to ask the user.
 
@@ -602,7 +602,7 @@ async function moveToSpace(ctx: Ctx, tabId: number, spaceName: string): Promise<
   const space = (await spaceTabs()).find((s: any) => s.space === spaceName);
   if (!space) throw new Error(`no space named ${spaceName}`);
   const forTab = space.tabs.find((t: any) => !t.pinned && !t.favorite)?.id ?? space.tabs[0]?.id;
-  if (!forTab) throw new Error(`${spaceName} has no tab, so dia-bridge cannot find its tab store`);
+  if (!forTab) throw new Error(`${spaceName} has no tab, so dia-browser-use cannot find its tab store`);
   const made: any = await hostCall("bgtab", { window: space.window, forTab, space: spaceName, url: "about:blank", index: space.tabs.length });
   const moved: any = await hostCall("movecontent", { window: space.window, forTab, pane: from.pane, tab: made.tab, index: 0 });
   if (!moved.moved) {
@@ -628,7 +628,7 @@ export async function takeOver(ctx: Ctx, tabId: number) {
   if (!rec) throw new Error("No agent holds this tab");
   let diaTab: string | undefined;
   if (rec.mode === "hidden") {
-    if (!rec.space) throw new Error("dia-bridge does not know the space of this tab");
+    if (!rec.space) throw new Error("dia-browser-use does not know the space of this tab");
     if (state.attached.has(tabId)) { await ctx.ext.call("detach", tabId).catch(() => {}); state.attached.delete(tabId); }
     state.refs.delete(tabId);
     state.lines.delete(tabId);
@@ -661,8 +661,8 @@ const str = (description: string) => ({ type: "string", description });
 const bool = (description: string) => ({ type: "boolean", description });
 
 // install-launchd puts the build id of the daemon bundle here (bun build --define). From source it is "source".
-declare const DIA_BRIDGE_BUILD: string | undefined;
-const DAEMON_BUILD = typeof DIA_BRIDGE_BUILD === "string" ? DIA_BRIDGE_BUILD : "source";
+declare const DIA_BROWSER_USE_BUILD: string | undefined;
+const DAEMON_BUILD = typeof DIA_BROWSER_USE_BUILD === "string" ? DIA_BROWSER_USE_BUILD : "source";
 
 export const TOOLS: Tool[] = [
   { name: "status", description: "Show whether Dia's extension and the AgentHost tweak are connected, and whether the user stopped agents.",
@@ -862,7 +862,7 @@ export const TOOLS: Tool[] = [
   { name: "handoff", description: "Ask the user to do a step only they can do (CAPTCHA, 2FA, sign-in, a payment). Shows a card in Dia and a notification. Then call handoff_wait.",
     input: { message: str("What the user must do, in one or two short sentences"), tabId: num("The tab where they must do it") }, required: ["message"],
     async run(ctx, a) {
-      // A page that dia-bridge can read as a sign-in or code step gets the mark on its own tab, not a card.
+      // A page that dia-browser-use can read as a sign-in or code step gets the mark on its own tab, not a card.
       if (a.tabId != null && state.work.has(a.tabId)) {
         const needsUser = await checkNeeds(ctx, a.tabId);
         if (needsUser) return { needsUser };
@@ -873,10 +873,10 @@ export const TOOLS: Tool[] = [
       await agentGroupFor(ctx, card.id, card.windowId).catch(() => {});
       state.work.set(card.id, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: card.index, windowId: card.windowId, agentGroup: -1 });
       const note = `${agentLabel(ctx.agent)} needs you: ${String(a.message).slice(0, 180)}`;
-      Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-bridge"`]);
+      Bun.spawn(["/usr/bin/osascript", "-e", `display notification ${JSON.stringify(note)} with title "dia-browser-use"`]);
       return { token, cardTabId: card.id };
     } },
-  { name: "wait_for_user", description: "Wait until a tab no longer needs the user (dia-bridge clears it when the page moves on). Call it after an action returns needsUser.",
+  { name: "wait_for_user", description: "Wait until a tab no longer needs the user (dia-browser-use clears it when the page moves on). Call it after an action returns needsUser.",
     input: { tabId: num("The tab"), timeoutSec: num("Default 600") }, required: ["tabId"],
     async run(_ctx, a) {
       const tabId = needTab(a, true);

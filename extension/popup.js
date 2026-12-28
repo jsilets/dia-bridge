@@ -1,5 +1,5 @@
 // The toolbar list: every tab an agent holds, with "Take over" and "Stop".
-// The worker relays each request to the dia-bridge daemon, which owns the agent state.
+// The worker relays each request to the dia-browser-use daemon, which owns the agent state.
 const list = document.getElementById('tabs');
 const errors = new Map();   // tabId -> the last error for that row
 let busy = null;            // the tabId of the row whose action runs now
@@ -87,7 +87,7 @@ async function refresh() {
   const note = document.getElementById('note');
   const tabs = r?.ok ? r.res.tabs : [];
   note.hidden = r?.ok ? !r.res.stopped : false;
-  note.textContent = r?.ok ? 'Agents are stopped. Run dia-bridge resume to let them run again.' : (r?.err || 'The dia-bridge daemon is not running.');
+  note.textContent = r?.ok ? 'Agents are stopped. Run dia-browser-use resume to let them run again.' : (r?.err || 'The dia-browser-use daemon is not running.');
   const inUse = tabs.length > 0;
   document.getElementById('state').textContent = inUse ? 'In use' : 'Standby';
   document.getElementById('icon').src = inUse ? 'icons/inuse-32.png' : 'icons/standby-32.png';

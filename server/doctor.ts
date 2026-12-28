@@ -1,9 +1,9 @@
-// The install manifest and `dia-bridge doctor`.
+// The install manifest and `dia-browser-use doctor`.
 // scripts/install writes a manifest of what it installed: the git commit, and a sha256 for each source file
 // and each installed file. Doctor compares three things, one line per check: the repo with the manifest
 // (did the code change since the install?), the installed files with the manifest (did something else change
 // them?), and the running parts with the installed files (does Dia or the daemon still run an old copy?).
-//   bun server/doctor.ts                 run the checks (also: dia-bridge doctor)
+//   bun server/doctor.ts                 run the checks (also: dia-browser-use doctor)
 //   bun server/doctor.ts daemon-build    print the build id that install-launchd puts in the daemon bundle
 //   bun server/doctor.ts write-manifest  write the manifest (scripts/install runs this)
 import { createHash } from "node:crypto";
@@ -17,7 +17,7 @@ const REPO = join(import.meta.dir, "..");
 const MANIFEST = join(SUPPORT, "install.json");
 const TWEAK = join(homedir(), "Library/Application Support/DiaPatches/local/AgentHost");
 const DIATWEAKS = join(homedir(), "Library/Application Support/DiaPatches/bin/diatweaks");
-const LABEL = "co.dia-bridge.daemon";
+const LABEL = "co.dia-browser-use.daemon";
 
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 function walk(dir: string): string[] {
@@ -153,11 +153,11 @@ export async function doctor(): Promise<{ ok: boolean; lines: Line[] }> {
   // MCP registration, for each client that is installed. A client without the server is a normal setup:
   // the user may register it in another client. So it is a status line, not a warning.
   const mcp = join(REPO, "server/mcp.ts");
-  for (const [client, cmd] of [["Claude Code", ["claude", "mcp", "get", "dia-bridge"]], ["Codex", ["codex", "mcp", "get", "dia-bridge"]]] as const) {
+  for (const [client, cmd] of [["Claude Code", ["claude", "mcp", "get", "dia-browser-use"]], ["Codex", ["codex", "mcp", "get", "dia-browser-use"]]] as const) {
     if (!which(cmd[0])) continue;
     const r = run([...cmd]);
-    add(r.ok ? true : "info", `${client} has the MCP server`, r.ok ? undefined : "not registered", `To use dia-bridge in ${client}, run: scripts/install`);
-    if (r.ok && !r.out.includes(mcp)) L[L.length - 1] = { ok: "warn", what: `${client} has the MCP server`, detail: "it points at another copy of dia-bridge", fix: `Run: ${cmd[0]} mcp remove dia-bridge, then scripts/install` };
+    add(r.ok ? true : "info", `${client} has the MCP server`, r.ok ? undefined : "not registered", `To use dia-browser-use in ${client}, run: scripts/install`);
+    if (r.ok && !r.out.includes(mcp)) L[L.length - 1] = { ok: "warn", what: `${client} has the MCP server`, detail: "it points at another copy of dia-browser-use", fix: `Run: ${cmd[0]} mcp remove dia-browser-use, then scripts/install` };
   }
   return { ok: L.every(l => l.ok !== false), lines: L };
 }

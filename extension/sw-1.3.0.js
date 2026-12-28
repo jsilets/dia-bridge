@@ -1,4 +1,4 @@
-// dia-bridge extension: runs tab, group, window and CDP commands for the local dia-bridge daemon.
+// dia-browser-use extension: runs tab, group, window and CDP commands for the local dia-browser-use daemon.
 // It connects out to ws://127.0.0.1:8765/ws. The daemon accepts only chrome-extension:// origins,
 // so web pages cannot drive it.
 // The file name carries the version (sw-<version>.js), and a new version needs a new file name.
@@ -74,7 +74,7 @@ async function paint() {
   const st = inUse ? 'inuse' : 'standby';
   try { await chrome.action.setIcon({ imageData: await imageFor(st) }); painted = st; } catch (e) { painted = `error: ${e?.message || e}`; }
   chrome.action.setBadgeText({ text: '' });
-  chrome.action.setTitle({ title: inUse ? 'dia-bridge: in use' : 'dia-bridge: standby' });
+  chrome.action.setTitle({ title: inUse ? 'dia-browser-use: in use' : 'dia-browser-use: standby' });
 }
 // The daemon sends {mode: "inuse" | "standby"} when it changes, and once at connect.
 function setUi(next) { inUse = next?.mode === 'inuse'; return paint(); }
@@ -87,7 +87,7 @@ const panelWaits = new Map();
 let panelSeq = 0;
 function askDaemon(req) {
   return new Promise(resolve => {
-    if (!ws || ws.readyState !== 1) return resolve({ ok: false, err: 'The dia-bridge daemon is not running.' });
+    if (!ws || ws.readyState !== 1) return resolve({ ok: false, err: 'The dia-browser-use daemon is not running.' });
     const rid = ++panelSeq;
     const timer = setTimeout(() => { panelWaits.delete(rid); resolve({ ok: false, err: 'The daemon did not answer.' }); }, 20000);
     panelWaits.set(rid, r => { clearTimeout(timer); resolve(r); });
