@@ -1,14 +1,14 @@
 # dia-bridge
 
-dia-bridge lets Claude Code, Codex and any other MCP agent use your [Dia](https://www.diabrowser.com) browser. Agents fill in forms, click through flows, take screenshots and move data from one site to another. They work in your real tabs, in any space, in the background. Dia shows what each agent does in the sidebar.
+dia-bridge lets Claude Code, Codex and any other MCP agent use your [Dia](https://www.diabrowser.com) browser. Agents fill in forms, change settings in dashboards that have no API, test a flow in your product and move data from one site to another. They work in your real tabs, in any space, in the background. Dia shows what each agent does.
 
-https://github.com/user-attachments/assets/00f22767-347b-4bf5-8b4b-5bb555e5bdcd
+![Dia with two agents at work. Claude fills in a store listing and an ideas board in your tabs, and reads Reddit in its own tabs. Codex changes deploy settings and tests a signup flow. The toolbar list shows that a tab in the Personal space needs your password.](https://github.com/user-attachments/assets/d6a65f86-b72d-4173-8d98-b5ca0bb7d9ea)
 
 - **It works in the background.** Dia never comes to the front, and the cursor never moves. You keep working in Dia or in another app.
-- **It uses your own tabs, in any space.** The agent can read and act on a tab you already have open, also in a space you are not looking at. It puts the tab back when it is done.
-- **Dia shows the work.** While an agent works on a tab, Dia puts the tab in a group with the agent's name, and the row says what the agent does, such as "Reading reddit.com". A check mark shows when the agent is done. A sign-in page shows "Needs your password".
-- **Several agents at once.** Each agent gets its own group, so Claude Code and Codex can work side by side.
-- **You stay in control.** The toolbar icon lists every tab an agent is using. Click **Take over** to go to the tab, also across spaces, or **Stop** to end the agent's work.
+- **It uses your own tabs.** An agent can act on a tab you already have open. It puts the tab back when it is done.
+- **It works in any space.** An agent can work in a space you are not looking at. The toolbar list groups the tabs by space, so you see the work in every space.
+- **Dia shows the work.** Each agent gets a group in the sidebar. Each tab says what the agent does now, such as "Filling in What's new". A check mark shows when the agent is done.
+- **You stay in control.** An agent stops at a password, a one-time code, a CAPTCHA or card details, and the tab says "Needs your password". Click **Take over** to go to the tab, also in another space, or **Stop** to end the agent's work.
 
 ## Install
 
@@ -51,15 +51,23 @@ Update, uninstall, the CLI and what to do after a Dia update: [docs/install.md](
 
 Ask your agent:
 
-> Use Dia. Find the 3 most upvoted feature requests on r/ObsidianMD this month. Add each one to the ideas board in my open tab, with its votes, link and a short quote.
+> Use Dia. In my open store console tab, fill in version 2.4 from CHANGELOG.md. Save it as a draft, and do not submit it.
 
-The agent reads Reddit in tabs of its own, then fills in the form in your tab three times. You can keep using Dia.
+> Use Dia. Find this month's top feature requests on r/ObsidianMD. Add each one to the ideas board in my open tab, with its link and a short quote.
 
-> Use Dia. In my Second space, go through the signup flow at http://localhost:3000/signup with test data and tell me what breaks.
+> Use Dia. In the deploy dashboard, add the production variable CHECKOUT_V2=true and save.
 
-The agent clicks through each step and reports what it finds. At a password step it stops and marks the tab "Needs your password". dia-bridge does not let an agent type into a password field. Click the toolbar icon, then **Take over**.
+> Use Dia. In my Personal space, start a return for order A-482913.
 
-The video uses a small sample app on localhost for the ideas board and the signup flow.
+![Three close-ups. Left: agents at work in your space. Middle: a tab in the Personal space that needs your password. Right: the store listing, saved, with a check mark on its tab.](https://github.com/user-attachments/assets/98321e7e-f1be-4697-a1f0-2d86401bac83)
+
+From left to right:
+
+- **Work in your space.** Claude and Codex each have a group. Each tab says what the agent does.
+- **Work in another space.** The agent stops at the sign-in and marks the tab "Needs your password". dia-bridge does not let an agent type into a password field.
+- **Done, in your tab.** The draft is saved, and the tab has a check mark.
+
+The images use small sample apps on localhost: Acme Console, Acme Cloud, Acme Store and Acme Notes. Reddit and Hacker News are the real sites, read without an account.
 
 ## How it works
 
