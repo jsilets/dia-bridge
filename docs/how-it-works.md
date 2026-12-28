@@ -29,6 +29,7 @@
 | `space_tabs`, `open_in_space` | List the tabs of every space by Dia tab id, and get a `tabId` for one in any space. You stay in your space. |
 | `work_on_tab`, `finish` | Mark one of your tabs as in use, then put it back where it was. In your group, the agent makes a nested group. It never edits your group. |
 | `navigate`, `snapshot`, `click`, `type`, `press`, `scroll`, `read_text`, `evaluate`, `wait_for`, `screenshot` | Read and use a page by element refs (`e5`), in a background tab. |
+| `read_network`, `read_console` | List the network requests and the console messages of a tab the agent works on. The daemon keeps the newest 300 of each for a tab. It keeps no request headers and no request bodies. The console turns on at the first `read_console`, and Dia then also sends the messages it kept from before. |
 | `handoff`, `handoff_wait` | Ask you to do a step only you can do (CAPTCHA, 2FA). |
 | `sidebar`, `sidebar_menu`, `group_icon`, `group_icon_names` | Sidebar control through AgentHost, for a tab given by `tabId`. `group_icon_names` lists the icon names that `group_icon` accepts. |
 

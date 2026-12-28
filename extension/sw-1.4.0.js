@@ -3,7 +3,7 @@
 // so web pages cannot drive it.
 // The file name carries the version (sw-<version>.js), and a new version needs a new file name.
 // Dia keeps running the script it registered for a URL, even after the extension's version changes.
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 let ws;
 const events = [];
 
@@ -11,6 +11,11 @@ function send(msg) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg))
 
 chrome.debugger.onDetach.addListener((src, reason) => send({ event: 'detach', tabId: src.tabId, reason }));
 chrome.tabs.onRemoved.addListener(tabId => send({ event: 'tabRemoved', tabId }));
+// Network and console events go to the daemon, which keeps the newest ones for read_network and read_console.
+// A tab sends them only after the daemon turns the domain on (Network at attach, Runtime and Log at the first read_console).
+const FORWARD = new Set(['Network.requestWillBeSent', 'Network.responseReceived', 'Network.loadingFinished', 'Network.loadingFailed',
+  'Runtime.consoleAPICalled', 'Runtime.exceptionThrown', 'Log.entryAdded']);
+chrome.debugger.onEvent.addListener((src, method, params) => { if (src.tabId && FORWARD.has(method)) send({ event: 'cdp', tabId: src.tabId, method, params }); });
 
 // Only these namespaces are reachable with `call`. No storage, cookies, history or downloads.
 const CALLABLE = new Set(['tabs', 'tabGroups', 'windows']);

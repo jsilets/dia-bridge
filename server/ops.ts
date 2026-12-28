@@ -228,12 +228,65 @@ async function cdp(ctx: Ctx, tabId: number, method: string, params: object = {})
   if (state.stopped) throw new Error("Stopped: the user clicked OK on Dia's debug bar. Do not retry. Ask the user to run `dia-browser-use resume` if they want agents back.");
   if (!state.attached.has(tabId)) {
     await ctx.ext.call("attach", tabId);
+    forgetPageData(tabId);  // a new debugger session: the console is off, and the old requests belong to earlier work
     state.attached.add(tabId);
+    // read_network needs the requests from the start of the work, so the tab reports them from now on.
+    await ctx.ext.call("cdp", [tabId, "Network.enable", {}]).catch(() => {});
   }
   return ctx.ext.call("cdp", [tabId, method, params]);
 }
 
+// ---- network requests and console messages ----
+// The extension forwards these CDP events for each attached tab. The daemon keeps the newest ones for each tab.
+// It keeps no request headers and no request body: they can hold a cookie, a token or a password.
+type NetReq = { id: string; method: string; url: string; type?: string; status?: number; mime?: string; failed?: string; ms?: number; bytes?: number; t0: number };
+type LogLine = { level: string; text: string; url?: string; line?: number };
+const KEEP = 300;
+const net = new Map<number, NetReq[]>(), logs = new Map<number, LogLine[]>(), consoleOn = new Set<number>();
+function keep<T>(m: Map<number, T[]>, tabId: number, item: T) {
+  const list = m.get(tabId) ?? [];
+  list.push(item);
+  if (list.length > KEEP) list.shift();
+  m.set(tabId, list);
+}
+const lastReq = (tabId: number, id: string) => net.get(tabId)?.findLast(r => r.id === id);
+const argText = (o: any) => o?.type === "string" ? o.value : o?.value !== undefined ? JSON.stringify(o.value) : String(o?.description ?? o?.unserializableValue ?? o?.type ?? "");
+function onCdpEvent(tabId: number, method: string, p: any) {
+  if (method === "Network.requestWillBeSent") {
+    // A redirect uses the same request id again. The old entry gets the status of the redirect.
+    const before = p.redirectResponse && lastReq(tabId, p.requestId);
+    if (before) { before.status = p.redirectResponse.status; before.ms = Math.round((p.timestamp - before.t0) * 1000); }
+    keep(net, tabId, { id: p.requestId, method: p.request?.method ?? "GET", url: String(p.request?.url ?? "").slice(0, 2000), type: p.type, t0: p.timestamp });
+  } else if (method === "Network.responseReceived") {
+    const r = lastReq(tabId, p.requestId);
+    if (r) { r.status = p.response?.status; r.mime = p.response?.mimeType; r.type = p.type ?? r.type; }
+  } else if (method === "Network.loadingFinished") {
+    const r = lastReq(tabId, p.requestId);
+    if (r) { r.ms = Math.round((p.timestamp - r.t0) * 1000); r.bytes = p.encodedDataLength; }
+  } else if (method === "Network.loadingFailed") {
+    const r = lastReq(tabId, p.requestId);
+    if (r) { r.failed = p.blockedReason ? `blocked: ${p.blockedReason}` : p.canceled ? "canceled" : (p.errorText || "failed"); r.ms = Math.round((p.timestamp - r.t0) * 1000); }
+  } else if (method === "Runtime.consoleAPICalled") {
+    const f = p.stackTrace?.callFrames?.[0];
+    keep(logs, tabId, { level: p.type === "warning" ? "warn" : p.type, text: (p.args ?? []).map(argText).join(" ").slice(0, 2000), url: f?.url || undefined, line: f ? f.lineNumber + 1 : undefined });
+  } else if (method === "Runtime.exceptionThrown") {
+    const d = p.exceptionDetails ?? {};
+    keep(logs, tabId, { level: "exception", text: String(d.exception?.description ?? d.text ?? "").slice(0, 2000), url: d.url || undefined, line: d.lineNumber !== undefined ? d.lineNumber + 1 : undefined });
+  } else if (method === "Log.entryAdded") {
+    const e = p.entry ?? {};
+    keep(logs, tabId, { level: e.level === "warning" ? "warn" : e.level, text: String(e.text ?? "").slice(0, 2000), url: e.url || undefined, line: e.lineNumber !== undefined ? e.lineNumber + 1 : undefined });
+  }
+}
+function forgetPageData(tabId: number) { net.delete(tabId); logs.delete(tabId); consoleOn.delete(tabId); }
+// Both tools need the events that extension 1.4.0 forwards. An older extension would give an empty list that looks like a quiet page.
+function needEvents(ctx: Ctx) {
+  const [major, minor] = String(ctx.ext.info()?.version ?? "0").split(".").map(Number);
+  if (major < 1 || (major === 1 && minor < 4)) throw new Error("Dia runs an older dia-browser-use extension that does not report network requests or console messages. Ask the user to quit and open Dia.");
+}
+
 export function onExtEvent(ev: any) {
+  if (ev.event === "cdp") { if (state.attached.has(ev.tabId)) onCdpEvent(ev.tabId, ev.method, ev.params ?? {}); return; }
+  if (ev.event === "tabRemoved") forgetPageData(ev.tabId);
   if (ev.event === "detach") {
     state.attached.delete(ev.tabId);
     state.refs.delete(ev.tabId);
@@ -836,6 +889,46 @@ export const TOOLS: Tool[] = [
       const r = await cdp(ctx, needTab(a), "Runtime.evaluate", { expression: a.expression, returnByValue: true, awaitPromise: true });
       if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
       return r.result?.value ?? null;
+    } },
+  { name: "read_network", description: "List the network requests of a tab since the agent started work on it: status, method, type, time and URL. Use it to find a failed or slow request after an action. With requestId, returns that request with its response body. Request headers and request bodies are never returned.",
+    input: { tabId: num("Tab"), filter: str("Only requests whose URL contains this text"), failedOnly: bool("Only requests that failed or got status 400 or more"), requestId: str("One request, with its response body"), max: num("Max requests, newest last, default 50"), clear: bool("Forget the listed tab's requests after this call, so the next call shows only new ones") },
+    required: ["tabId"], async run(ctx, a) {
+      const tabId = needTab(a);
+      needEvents(ctx);
+      await cdp(ctx, tabId, "Network.enable");
+      const all = net.get(tabId) ?? [];
+      const show = ({ t0, ...r }: NetReq) => r;
+      if (a.requestId) {
+        const r = all.findLast(x => x.id === a.requestId);
+        if (!r) throw new Error(`no request ${a.requestId} in tab ${tabId}`);
+        const b = await cdp(ctx, tabId, "Network.getResponseBody", { requestId: r.id }).catch((e: any) => ({ error: String(e?.message ?? e) }));
+        return { ...show(r), body: b.error ? undefined : b.base64Encoded ? `(binary, ${b.body.length} base64 characters)` : String(b.body).slice(0, 20000), bodyError: b.error };
+      }
+      let list = all;
+      if (a.filter) list = list.filter(r => r.url.includes(a.filter));
+      if (a.failedOnly) list = list.filter(r => r.failed || (r.status ?? 0) >= 400);
+      const out = { total: list.length, requests: list.slice(-(a.max ?? 50)).map(show) };
+      if (a.clear) net.delete(tabId);
+      return out;
+    } },
+  { name: "read_console", description: "List the console messages and JavaScript errors of a tab. The first call for a tab turns the console on and returns what the page logged before, as far as Dia kept it. Use it to find why a page does not work.",
+    input: { tabId: num("Tab"), errorsOnly: bool("Only errors and exceptions"), filter: str("Only messages that contain this text"), max: num("Max messages, newest last, default 50"), clear: bool("Forget the tab's messages after this call, so the next call shows only new ones") },
+    required: ["tabId"], async run(ctx, a) {
+      const tabId = needTab(a);
+      needEvents(ctx);
+      // Runtime.enable is on only from the first read: a page can detect it, and bot checks look for it.
+      await cdp(ctx, tabId, "Log.enable");  // also attaches, which resets consoleOn
+      if (!consoleOn.has(tabId)) {
+        await cdp(ctx, tabId, "Runtime.enable");
+        consoleOn.add(tabId);
+        await Bun.sleep(150);  // Dia sends the messages it kept right after the enable
+      }
+      let list = logs.get(tabId) ?? [];
+      if (a.errorsOnly) list = list.filter(l => l.level === "error" || l.level === "exception");
+      if (a.filter) list = list.filter(l => l.text.includes(a.filter));
+      const out = { total: list.length, messages: list.slice(-(a.max ?? 50)) };
+      if (a.clear) logs.delete(tabId);
+      return out;
     } },
   { name: "screenshot", description: "Save a PNG of a tab, even in the background, and return its file path.", input: { tabId: num("Tab") }, required: ["tabId"],
     async run(ctx, a) {
