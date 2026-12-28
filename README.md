@@ -1,6 +1,6 @@
-# dia-bridge
+# dia-browser-use
 
-dia-bridge lets Claude Code, Codex and any other MCP agent use your [Dia](https://www.diabrowser.com) browser. Agents fill in forms, change settings in dashboards that have no API, test a flow in your product and move data from one site to another. They work in your real tabs, in any space, in the background. Dia shows what each agent does.
+dia-browser-use lets Claude Code, Codex and any other MCP agent use your [Dia](https://www.diabrowser.com) browser. Agents fill in forms, change settings in dashboards that have no API, test a flow in your product and move data from one site to another. They work in your real tabs, in any space, in the background. Dia shows what each agent does.
 
 ![Dia with two agents at work. Claude fills in a store listing and an ideas board in your tabs, and reads Reddit in its own tabs. Codex changes deploy settings and tests a signup flow. The toolbar list shows that a tab in the Personal space needs your password.](https://github.com/user-attachments/assets/d6a65f86-b72d-4173-8d98-b5ca0bb7d9ea)
 
@@ -15,8 +15,8 @@ dia-bridge lets Claude Code, Codex and any other MCP agent use your [Dia](https:
 You need macOS on Apple silicon, [Bun](https://bun.sh), Dia in `/Applications`, and [DiaTweaks](https://github.com/JaceThings/DiaTweaks). Install DiaTweaks from source, at a commit you reviewed.
 
 ```sh
-git clone https://github.com/jsilets/dia-bridge
-cd dia-bridge
+git clone https://github.com/jsilets/dia-browser-use
+cd dia-browser-use
 scripts/install --relaunch
 ```
 
@@ -32,15 +32,15 @@ bun server/cli.ts doctor
 <summary>Add the MCP server to another client</summary>
 
 ```sh
-claude mcp add --scope user dia-bridge -- bun /path/to/dia-bridge/server/mcp.ts
-codex mcp add dia-bridge -- bun /path/to/dia-bridge/server/mcp.ts
-gemini mcp add dia-bridge bun /path/to/dia-bridge/server/mcp.ts
+claude mcp add --scope user dia-browser-use -- bun /path/to/dia-browser-use/server/mcp.ts
+codex mcp add dia-browser-use -- bun /path/to/dia-browser-use/server/mcp.ts
+gemini mcp add dia-browser-use bun /path/to/dia-browser-use/server/mcp.ts
 ```
 
 A client with a JSON config, such as Cursor or Claude Desktop:
 
 ```json
-{ "mcpServers": { "dia-bridge": { "command": "bun", "args": ["/path/to/dia-bridge/server/mcp.ts"] } } }
+{ "mcpServers": { "dia-browser-use": { "command": "bun", "args": ["/path/to/dia-browser-use/server/mcp.ts"] } } }
 ```
 
 </details>
@@ -64,7 +64,7 @@ Ask your agent:
 From left to right:
 
 - **Work in your space.** Claude and Codex each have a group. Each tab says what the agent does.
-- **Work in another space.** The agent stops at the sign-in and marks the tab "Needs your password". dia-bridge does not let an agent type into a password field.
+- **Work in another space.** The agent stops at the sign-in and marks the tab "Needs your password". dia-browser-use does not let an agent type into a password field.
 - **Done, in your tab.** The draft is saved, and the tab has a check mark.
 
 The images use small sample apps on localhost: Acme Console, Acme Cloud, Acme Store and Acme Notes. Reddit and Hacker News are the real sites, read without an account.
@@ -85,9 +85,9 @@ More: [how it works](docs/how-it-works.md) and [what we measured in Dia](docs/di
 
 ## Status
 
-dia-bridge is early. It is tested with Dia 1.63 on macOS. The tweak uses private parts of Dia. It checks for each part when Dia starts, so a Dia update turns off only the features that changed. `doctor` tells you which ones.
+dia-browser-use is early. It is tested with Dia 1.63 on macOS. The tweak uses private parts of Dia. It checks for each part when Dia starts, so a Dia update turns off only the features that changed. `doctor` tells you which ones.
 
-dia-bridge is not made by or affiliated with The Browser Company.
+dia-browser-use is not made by or affiliated with The Browser Company or the [browser-use](https://github.com/browser-use/browser-use) project.
 
 ## License
 

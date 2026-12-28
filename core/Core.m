@@ -1,5 +1,5 @@
 #include <dlfcn.h>
-// dia-bridge core: the AgentHost commands. AgentHost (tweak/AgentHost) loads this dylib at run
+// dia-browser-use core: the AgentHost commands. AgentHost (tweak/AgentHost) loads this dylib at run
 // time, so a change here needs no Dia relaunch. Build and load it with scripts/build-core.
 #include <malloc/malloc.h>
 #import <QuartzCore/QuartzCore.h>
@@ -32,7 +32,7 @@ long long DPSessionOf(id contents);  // DiaPatches: the ArcBrowser behind a wind
 
 // NSPopover show calls go through this hook. It is installed once per process; an old core stays
 // loaded after a reload, so the hook's code stays valid.
-//  - While dia-bridge runs an icon command, the picker is hidden before it draws, and an anchor
+//  - While dia-browser-use runs an icon command, the picker is hidden before it draws, and an anchor
 //    outside the view is moved inside. Dia anchors a nested group's picker at the outer width
 //    (x=187 in a 185-wide cell), and NSPopover refuses to show there (measured on Dia 1.63).
 //  - A short log helps diagnose pickers that do not open.
@@ -72,12 +72,12 @@ static void DPPoll(double seconds, BOOL (^check)(void), void (^done)(BOOL ok));
 static BOOL DPHidingNewWindow;
 static IMP DPOrigMakeKey, DPOrigOrderFront, DPOrigOrderFrontRegardless, DPOrigActivate, DPOrigActivateIgnoring, DPOrigMakeKeyWindow;
 // Selectors are unique per process, so this key stays the same across core reloads.
-#define DPAgentWindowKey ((const void *)sel_registerName("diaBridgeAgentWindow"))
+#define DPAgentWindowKey ((const void *)sel_registerName("diaBrowserUseAgentWindow"))
 
 // Dia restores the agent window at relaunch as a plain window with the same identifier,
 // so the core keeps that identifier in a file and hides any window that has it.
 static NSString *DPAgentIDPath(void) {
-    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-bridge/agent-window.txt"];
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-browser-use/agent-window.txt"];
 }
 static NSString *DPSavedAgentID(void) {
     static NSString *cached;
@@ -205,7 +205,7 @@ static void DPEnsureAgentWindow(void (^done)(NSWindow *w, NSString *err)) {
     });
 }
 
-// Dia runs with --enable-applescript-javascript so that dia-bridge can use Dia's own "execute".
+// Dia runs with --enable-applescript-javascript so that dia-browser-use can use Dia's own "execute".
 // That flag would let any app with Automation access run JavaScript in the user's tabs, so only
 // in-process calls (no Apple event) may execute. Outside callers get an error.
 static IMP DPOrigExecJS;
@@ -213,7 +213,7 @@ static id DPExecJSGate(id self, SEL _cmd, NSScriptCommand *command) {
     if (![command isKindOfClass:NSScriptCommand.class] || command.appleEvent) {
         if ([command isKindOfClass:NSScriptCommand.class]) {
             command.scriptErrorNumber = -10006;
-            command.scriptErrorString = @"dia-bridge blocks JavaScript from other apps.";
+            command.scriptErrorString = @"dia-browser-use blocks JavaScript from other apps.";
         }
         return nil;
     }
@@ -562,7 +562,7 @@ static void DPEndTracking(NSMenu *menu) {
 
 static void DPRunItem(NSMenuItem *item) {
     NSMenu *menu = item.menu;
-    if (!menu) { os_log(OS_LOG_DEFAULT, "dia-bridge core: menu item has no menu"); return; }
+    if (!menu) { os_log(OS_LOG_DEFAULT, "dia-browser-use core: menu item has no menu"); return; }
     [menu performActionForItemAtIndex:[menu indexOfItem:item]];
     DPEndTracking(menu);
 }
@@ -2706,7 +2706,7 @@ static void DPCoreHandleInner(NSDictionary *req, DPReplyBlock reply) {
             DPPageCursorTimer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { DPPageCursorTick(); }];
             [NSRunLoop.mainRunLoop addTimer:DPPageCursorTimer forMode:NSRunLoopCommonModes];
         }
-        // flight: seconds until the cursor arrives; the bridge waits that long before it sends the click.
+        // flight: seconds until the cursor arrives; the daemon waits that long before it sends the click.
         return reply(@{ @"shown": @(secs >= 0), @"flight": @(MAX(secs, 0)) }, nil);
     }
     // Test-lab: render the content pane of a shown tab, with the cursor where it is drawn now (mid-flight too).

@@ -1,14 +1,14 @@
-// AgentHost: a local DiaTweaks tweak that lets dia-bridge run Dia's own sidebar menu items
+// AgentHost: a local DiaTweaks tweak that lets dia-browser-use run Dia's own sidebar menu items
 // (group icon, nested group, separate, color, move) without showing a menu. A shown menu brings
 // Dia's window to the front; a menu item run from code does not.
 //
 // AgentHost itself is small and stable: the socket, `ping`, `reload`, and a hook that catches a
-// menu before Dia shows it. The commands live in a core dylib (dia-bridge/core/Core.m) that
-// AgentHost loads from ~/Library/Application Support/dia-bridge/core/ at launch and on `reload`.
+// menu before Dia shows it. The commands live in a core dylib (dia-browser-use/core/Core.m) that
+// AgentHost loads from ~/Library/Application Support/dia-browser-use/core/ at launch and on `reload`.
 // So a change to the commands needs no Dia relaunch.
 //
 // Protocol: one JSON object per line on the Unix socket
-//   ~/Library/Application Support/dia-bridge/host.sock   (mode 0600, same-user peers only)
+//   ~/Library/Application Support/dia-browser-use/host.sock   (mode 0600, same-user peers only)
 // Requests:  {"id":1,"cmd":"ping"}  {"id":2,"cmd":"reload"}  anything else goes to the core.
 // Replies:   {"id":N,"ok":true,"res":...} or {"id":N,"ok":false,"err":"..."}
 #import "StdPatch/StdPatch.h"
@@ -69,7 +69,7 @@ static DPCoreHandleFn DPCore;
 static NSString *DPCoreName, *DPCoreVersion;
 
 static NSString *DPSupportDir(void) {
-    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-bridge"];
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-browser-use"];
 }
 
 // Loads the newest core-*.dylib. The file must belong to this user and be writable only by them.
@@ -188,9 +188,9 @@ static void DPStartHost(void) {
     os_log(OS_LOG_DEFAULT, "AgentHost: listening on %{public}@", path);
 }
 
-// scripts/install-tweak copies the dia-bridge extension here; Dia then loads it in every profile.
+// scripts/install-tweak copies the dia-browser-use extension here; Dia then loads it in every profile.
 static NSString *DPExtensionFolder(void) {
-    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-bridge/extension"];
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/dia-browser-use/extension"];
 }
 
 static void DPInstallAgentHost(void) {
@@ -210,8 +210,8 @@ static void DPInstallAgentHost(void) {
 DP_PATCH(DPAgentHost) {
     .key = @"agentHost",
     .defaultOn = YES,
-    .title = @"dia-bridge Agent Host",
-    .detail = @"Lets dia-bridge run sidebar menu items, such as a group's icon, without showing a menu. Listens only on a private socket for your own user.",
+    .title = @"dia-browser-use Agent Host",
+    .detail = @"Lets dia-browser-use run sidebar menu items, such as a group's icon, without showing a menu. Listens only on a private socket for your own user.",
     .symbol = @"point.3.connected.trianglepath.dotted",
     .tint = @"systemOrangeColor",
     .section = @"Local",

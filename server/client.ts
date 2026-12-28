@@ -11,7 +11,7 @@ function once(tool: string, args: unknown, agent: string, timeoutMs: number): Pr
     let buf = "";
     let settled = false;
     const done = (fn: () => void) => { if (!settled) { settled = true; clearTimeout(timer); fn(); } };
-    const timer = setTimeout(() => done(() => reject(new Error(`dia-bridge timed out on ${tool}`))), timeoutMs);
+    const timer = setTimeout(() => done(() => reject(new Error(`dia-browser-use timed out on ${tool}`))), timeoutMs);
     Bun.connect({
       unix: DAEMON_SOCK,
       socket: {
@@ -38,7 +38,7 @@ async function startDaemon() {
     await Bun.sleep(100);
     if (existsSync(DAEMON_SOCK)) { try { await once("ping", {}, "client", 1000); return; } catch {} }
   }
-  throw new Error("could not start the dia-bridge daemon");
+  throw new Error("could not start the dia-browser-use daemon");
 }
 
 export async function callTool(tool: string, args: unknown = {}, agent = "agent", timeoutMs = 120000): Promise<any> {

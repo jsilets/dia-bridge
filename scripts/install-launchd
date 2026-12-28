@@ -1,24 +1,24 @@
 #!/bin/sh
-# Keeps the dia-bridge daemon running at login, so the extension can always connect.
+# Keeps the dia-browser-use daemon running at login, so the extension can always connect.
 # launchd runs a one-file bundle of the daemon in Application Support, not the repo: a launchd job that
 # reads ~/Documents waits on a macOS privacy prompt for the Documents folder, and the daemon never starts.
 # Run this again after you change server/, to install the new daemon.
-# Undo: launchctl bootout gui/$(id -u)/co.dia-bridge.daemon && rm ~/Library/LaunchAgents/co.dia-bridge.daemon.plist
+# Undo: launchctl bootout gui/$(id -u)/co.dia-browser-use.daemon && rm ~/Library/LaunchAgents/co.dia-browser-use.daemon.plist
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 bun=$(command -v bun)
-support="$HOME/Library/Application Support/dia-bridge"
-plist="$HOME/Library/LaunchAgents/co.dia-bridge.daemon.plist"
+support="$HOME/Library/Application Support/dia-browser-use"
+plist="$HOME/Library/LaunchAgents/co.dia-browser-use.daemon.plist"
 log="$support/daemon.log"
 mkdir -p "$support"
-# The bundle reports its build id in the status tool, so dia-bridge doctor can tell an old daemon apart.
+# The bundle reports its build id in the status tool, so dia-browser-use doctor can tell an old daemon apart.
 build=$("$bun" "$here/server/doctor.ts" daemon-build)
-"$bun" build "$here/server/daemon.ts" --target=bun --define "DIA_BRIDGE_BUILD=\"$build\"" --outfile "$support/daemon.js" >/dev/null
+"$bun" build "$here/server/daemon.ts" --target=bun --define "DIA_BROWSER_USE_BUILD=\"$build\"" --outfile "$support/daemon.js" >/dev/null
 cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>co.dia-bridge.daemon</string>
+  <key>Label</key><string>co.dia-browser-use.daemon</string>
   <key>ProgramArguments</key><array><string>$bun</string><string>$support/daemon.js</string></array>
   <key>WorkingDirectory</key><string>$support</string>
   <key>RunAtLoad</key><true/>
@@ -27,8 +27,8 @@ cat > "$plist" <<PLIST
   <key>StandardErrorPath</key><string>$log</string>
 </dict></plist>
 PLIST
-launchctl bootout "gui/$(id -u)/co.dia-bridge.daemon" 2>/dev/null || true
+launchctl bootout "gui/$(id -u)/co.dia-browser-use.daemon" 2>/dev/null || true
 # bootout returns before the old job is gone, and bootstrap fails with error 5 until then.
-for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$(id -u)/co.dia-bridge.daemon" >/dev/null 2>&1 || break; sleep 0.5; done
+for _ in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$(id -u)/co.dia-browser-use.daemon" >/dev/null 2>&1 || break; sleep 0.5; done
 launchctl bootstrap "gui/$(id -u)" "$plist"
-echo "dia-bridge daemon runs at login. Log: $log"
+echo "dia-browser-use daemon runs at login. Log: $log"

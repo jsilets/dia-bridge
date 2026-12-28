@@ -26,7 +26,7 @@ These notes record what we measured in Dia 1.63 and how the core finds Dia's pri
 - Each Dia space uses one Chromium profile, and several spaces can share one profile. The extension runs in every profile.
 - Each Dia window keeps its own tab list per space. A cross-window `move` fails with "Dia couldn't move the tab to the requested profile".
 - A Chromium tab id links to Dia's tab id exactly. Each content pane of a Dia tab has a `tabSessionID`, and it equals the extension's `chrome.tabs` id. Measured in lab2 on 4 of 4 tabs: 2 in the shown space, 1 woken in a hidden space, and 1 new in a hidden space. The pane id also equals the `contentID` that `tabstate` reports.
-- The core command `diatab {chromeTabId}` uses that link. It asks every controller of every window for each tab that the scripting model lists, drawn or not, with `TabQueryUtilities._tab`. It reads typed fields only and destroys each `TabModel` copy. It works outside the lab when the `findtab` probe passes (see [Dia updates](#dia-updates)). The bridge finds rows only this way: no URL match and no title. A row command (`nest`, `run`, `items`, `icon`, `iconnames`) gets `id:<Dia tab id>`. When `diatab` finds no tab, the bridge refuses.
+- The core command `diatab {chromeTabId}` uses that link. It asks every controller of every window for each tab that the scripting model lists, drawn or not, with `TabQueryUtilities._tab`. It reads typed fields only and destroys each `TabModel` copy. It works outside the lab when the `findtab` probe passes (see [Dia updates](#dia-updates)). The daemon finds rows only this way: no URL match and no title. A row command (`nest`, `run`, `items`, `icon`, `iconnames`) gets `id:<Dia tab id>`. When `diatab` finds no tab, the daemon refuses.
 - A wake by a short space switch in your window does not pass. Measured: it showed the other space for about 300 ms and brought Dia to the front, also with screen updates disabled.
 
 How `open_in_space` works:
@@ -34,12 +34,12 @@ How `open_in_space` works:
 1. `space_tabs` reads the scripting model. It gives each tab's Dia id, space and url. Titles come only when asked.
 2. With `diaTabId`, the agent gets your own tab, in any space. When the tab's content pane already has a `tabSessionID` and the extension knows that tab, the agent uses it. A sleeping tab wakes in place through Dia's own tab store, with no space switch:
    1. `bgtab` makes a carrier tab with the same URL, with `.loadInBackground`, next to the tab. Dia loads its page, also in a hidden space.
-   2. The bridge waits until the carrier's pane has a `tabSessionID` that the extension knows (at most 10 s).
+   2. The daemon waits until the carrier's pane has a `tabSessionID` that the extension knows (at most 10 s).
    3. `movecontent` moves that pane into your tab, and closes the carrier through `_closeTabs` in the same main-queue turn. The space keeps one row and its selection.
    4. `closepanes` closes the old sleeping pane with `.preserve`. `flushtabs` writes the change.
    The tab keeps its Dia id and its place. The returned `tabId` is the pane's `tabSessionID`.
 3. With `space` and `url`, the agent makes a new tab. In the space that your window shows, the extension makes it in the agent's group. In another space, `bgtab` makes Dia's own background tab at the end of that space's Recents. That tab gets no Chrome group: Dia keeps Chrome groups in the shown space, so `tabs.group` moves a tab out of a hidden space (measured on Dia 1.63). For the same reason, your own tab in a hidden space stays out of any group while an agent works in it.
-   The core picks the window by `window` (from `spacetabs`) and the profile's controller by `forTab` (a tab that the controller holds). A space with no tab fails, because the bridge cannot find its controller.
+   The core picks the window by `window` (from `spacetabs`) and the profile's controller by `forTab` (a tab that the controller holds). A space with no tab fails, because the daemon cannot find its controller.
 4. With `background`, the page opens in the hidden agent window instead. That window is a real Dia window, kept at alpha 0, behind all windows, and deaf to the mouse. Pinned tabs and favorites show in it too, so an agent can load one there, and your click takes over the live page.
 
 The earlier "covered switch" showed the other space under a still picture of your window. It was a screen trick and not a real load, so the code is removed.
@@ -144,7 +144,7 @@ Dia updates often, and the core uses Dia's private Swift types. The core does no
 To see the state, ask the core or the MCP `status` tool:
 
 ```sh
-printf '{"cmd":"capabilities"}\n' | nc -U -w 5 ~/Library/Application\ Support/dia-bridge/host.sock
+printf '{"cmd":"capabilities"}\n' | nc -U -w 5 ~/Library/Application\ Support/dia-browser-use/host.sock
 ```
 
 When a Dia update turns a feature off:

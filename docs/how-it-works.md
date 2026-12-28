@@ -7,8 +7,8 @@
 | `extension/` | An MV3 extension. It controls tabs, groups and windows, and it uses `chrome.debugger` (CDP) for background input, screenshots and the accessibility tree. |
 | `server/daemon.ts` | One daemon. It listens on `127.0.0.1:8765/ws` for the extension (only `chrome-extension://` origins) and on `daemon.sock` (mode 0600) for clients. |
 | `server/mcp.ts` | An MCP stdio server. It starts the daemon when it is not running. |
-| `server/cli.ts` | The `dia-bridge` CLI. Each tool is a subcommand. |
-| `tweak/AgentHost/` | A local [DiaTweaks](https://github.com/JaceThings/DiaTweaks) tweak that runs inside Dia. It listens on `~/Library/Application Support/dia-bridge/host.sock` and loads the core. It also catches a group's menu before Dia shows it. |
+| `server/cli.ts` | The `dia-browser-use` CLI. Each tool is a subcommand. |
+| `tweak/AgentHost/` | A local [DiaTweaks](https://github.com/JaceThings/DiaTweaks) tweak that runs inside Dia. It listens on `~/Library/Application Support/dia-browser-use/host.sock` and loads the core. It also catches a group's menu before Dia shows it. |
 | `core/` | The sidebar commands (rows, menus, nest, icon). AgentHost loads them as a dylib. `scripts/build-core` builds a new core and loads it into the running Dia, with no relaunch (for quick tests). |
 | `tools/` | Swift helpers from the research: background clicks, Accessibility presses, window order checks. |
 
@@ -36,7 +36,7 @@ The MCP server and the CLI start the daemon when it is not running. `scripts/ins
 
 ## The toolbar icon
 
-The dia-bridge icon in Dia's toolbar has two states:
+The dia-browser-use icon in Dia's toolbar has two states:
 
 | State | Icon |
 |---|---|
@@ -47,7 +47,7 @@ The icon shows no count, no animation and no badge. Each agent tab row shows wha
 
 ## Take over and Stop
 
-Click the dia-bridge icon to see every tab that an agent holds. Each row shows the tab, the agent, and the agent's line. Each row has two buttons:
+Click the dia-browser-use icon to see every tab that an agent holds. Each row shows the tab, the agent, and the agent's line. Each row has two buttons:
 
 | Button | What it does |
 |---|---|
@@ -73,11 +73,11 @@ Every agent tab has one short line that says what the agent does there. Each act
 | any action with `intent` | the agent's own words, such as "Checking the vendor portal" |
 | a step for the user | Needs your password |
 
-The agent can pass `intent` on `navigate`, `snapshot`, `click` and `type`. Without it, dia-bridge writes the line from the action, so the line never goes stale. `status` returns the lines, and Dia shows each one as the second line of the agent's tab row. Dia builds that line only from its own sources and clears it when it redraws the row, so the core keeps the wanted line per tab and sets it again within half a second (`rowline`). A line for a row that is not drawn (another space) stays for 10 minutes. `finish` and 2 minutes without an action clear it.
+The agent can pass `intent` on `navigate`, `snapshot`, `click` and `type`. Without it, dia-browser-use writes the line from the action, so the line never goes stale. `status` returns the lines, and Dia shows each one as the second line of the agent's tab row. Dia builds that line only from its own sources and clears it when it redraws the row, so the core keeps the wanted line per tab and sets it again within half a second (`rowline`). A line for a row that is not drawn (another space) stays for 10 minutes. `finish` and 2 minutes without an action clear it.
 
 ## Dia's own agent signals on the tab row
 
-Dia has built-in agent signals on tab rows, made for its own agents. dia-bridge turns them on for any agent:
+Dia has built-in agent signals on tab rows, made for its own agents. dia-browser-use turns them on for any agent:
 
 | When | Row shows |
 |---|---|
@@ -86,9 +86,9 @@ Dia has built-in agent signals on tab rows, made for its own agents. dia-bridge 
 | The tab needs the user | a blue dot and an italic line, such as "Needs your password" |
 | The agent finishes the tab (`finish`) | a blue check, until the agent works on the tab again, the tab closes, or the user removes the agent group |
 
-The core command `agentstatus` writes these values in `TabUI.TabStatusController`, the place where Dia computes the row. It finds field offsets at run time from Swift metadata. If a Dia update renames those types, it returns an error and writes nothing. The bridge finds the row by Dia's own tab id, so a changing page title does not lose it.
+The core command `agentstatus` writes these values in `TabUI.TabStatusController`, the place where Dia computes the row. It finds field offsets at run time from Swift metadata. If a Dia update renames those types, it returns an error and writes nothing. The daemon finds the row by Dia's own tab id, so a changing page title does not lose it.
 
-No signal goes away because the user looked at the tab. Dia clears the done check when the user opens the tab (its unread logic), so the bridge sends each signal with `keep`. The core then keeps the wanted signals per Dia tab id and checks the row twice a second. It reads the row's fields and writes the signals again only when they differ. Dia also draws no done check on the selected row. While the done check is wanted, the core turns off the row's own `isTabSelected` flag. That flag only picks the check and the title fade; the selection highlight and Dia's selection do not change. A kept entry ends when every signal is off or the tab closes. With `endWithGroup`, it also ends when the row leaves its group, because Dia sends no `tabGroups.onRemoved` event. The core command `keptsignals` lists the entries.
+No signal goes away because the user looked at the tab. Dia clears the done check when the user opens the tab (its unread logic), so the daemon sends each signal with `keep`. The core then keeps the wanted signals per Dia tab id and checks the row twice a second. It reads the row's fields and writes the signals again only when they differ. Dia also draws no done check on the selected row. While the done check is wanted, the core turns off the row's own `isTabSelected` flag. That flag only picks the check and the title fade; the selection highlight and Dia's selection do not change. A kept entry ends when every signal is off or the tab closes. With `endWithGroup`, it also ends when the row leaves its group, because Dia sends no `tabGroups.onRemoved` event. The core command `keptsignals` lists the entries.
 
 ## The agent's hand on the page
 
@@ -108,14 +108,14 @@ The page zoom is not taken into account: at a zoom other than 100%, the hand lan
 
 ## Needs you
 
-dia-bridge decides when a tab needs the user. The agent does not have to remember to ask. After `navigate`, `click`, and `type` with `submit`, the bridge checks the page for a password field, a one-time code field, card fields, or a captcha. When it finds one:
+dia-browser-use decides when a tab needs the user. The agent does not have to remember to ask. After `navigate`, `click`, and `type` with `submit`, the daemon checks the page for a password field, a one-time code field, card fields, or a captcha. When it finds one:
 
 - The tab's line changes to "Needs your password" (or code, card details, captcha), and it stays until the step is done.
 - macOS shows a notification.
 - The action returns `needsUser`, and every later action on that tab fails with the same message. The message tells the agent to say in its chat what it needs, then to call `wait_for_user`.
 - `type` never types into a password, one-time code, or card field.
 
-The bridge checks the page again every 1.5 seconds. When the step is gone, the line changes to "Continuing", and `wait_for_user` returns.
+The daemon checks the page again every 1.5 seconds. When the step is gone, the line changes to "Continuing", and `wait_for_user` returns.
 
 ## No debug bar
 
