@@ -147,7 +147,7 @@ export async function doctor(): Promise<{ ok: boolean; lines: Line[] }> {
     const cap = await hostCall("capabilities", {}, 5000).catch((e: Error) => ({ error: e.message }));
     const off = cap.features ? Object.entries(cap.features).filter(([k, v]) => v !== true && !k.startsWith("lab.")) : [];
     add(cap.error ? false : off.length ? "warn" : true, "Core features work in this Dia", cap.error ?? (off.length ? off.map(([, v]) => v).join("; ") : `all on, Dia ${cap.dia}`),
-      "A Dia update changed a private type. See \"Dia updates\" in the README.");
+      "A Dia update changed a private type. See \"Dia updates\" in docs/dia-internals.md.");
   }
 
   // MCP registration, for each client that is installed.

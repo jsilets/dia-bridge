@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 # Makes test tabs in lab2: 4 Recents tabs in the shown space (through the extension), then moves 3 of
 # them to the other space with the scripting move, so they sleep there. Prints the resulting tab ids.
-import json, subprocess, time
-H = '/Users/josh/DiaLab2/bin/h'; C = '/Users/josh/DiaLab2/bin/cli'
+import json, subprocess, time, os
+H = os.path.expanduser('~/DiaLab2/bin/h'); C = os.path.expanduser('~/DiaLab2/bin/cli')
 def h(req): return json.loads(subprocess.run([H, json.dumps(req)], capture_output=True, text=True).stdout)['res']
 def cli(*a): return json.loads(subprocess.run([C, *a], capture_output=True, text=True).stdout)
 spaces = h({'cmd': 'spacetabs', 'all': True})
