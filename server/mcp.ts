@@ -13,7 +13,7 @@ const server = new Server(
       "dia-bridge controls the user's Dia browser in the background. Open your own tabs with tab_open. " +
       "To use a tab the user already has, call work_on_tab first, and call finish when you are done. " +
       "Read pages with snapshot and act with click and type by ref. Never bring Dia to the front. " +
-      "If a tool says the user stopped agents, stop and tell the user. For CAPTCHA, 2FA, sign-in or payment, call handoff.",
+      "If a tool says the user stopped agents, stop and tell the user. When a tool returns needsUser (a password, a code, a CAPTCHA or card details), tell the user and call wait_for_user. Call handoff only for a step that needs the user and that dia-bridge did not detect.",
   },
 );
 
