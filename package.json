@@ -1,7 +1,7 @@
 {
   "name": "dia-browser-use",
   "version": "0.1.0",
-  "description": "Let local agents control the Dia browser in the background.",
+  "description": "Let AI agents work in your Dia browser, alongside you.",
   "type": "module",
   "license": "MIT",
   "bin": {
