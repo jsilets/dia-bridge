@@ -1,0 +1,28 @@
+#!/bin/sh
+# Puts the lab2 Dia into the state of the README pictures in about a minute, with its window off the screen.
+# Real dia-browser-use tool calls make every mark. This script makes the calls, not live agents.
+#   server.ts, apps.ts   the sample apps (Acme Console, Cloud, Store, Notes) on 127.0.0.1:4310
+#   setup.py             the user's own tabs
+#   scene.sh             the tool calls of the two agents
+# After it, ~/DiaLab2/bin/h '{"cmd":"labshow"}' shows the window for a screen capture.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd); L=$HOME/DiaLab2; C=$L/bin/cli
+kill $(lsof -ti :4310) 2>/dev/null || true
+(cd "$here" && PORT=4310 exec nohup bun server.ts) > /tmp/readme-scene-acme.log 2>&1 &
+"$L/bin/quit" 2>/dev/null || true
+kill $(lsof -nP -tiTCP:8767 -sTCP:LISTEN) 2>/dev/null || true   # the lab2 daemon; the next CLI call starts it again
+/usr/bin/python3 -c "
+import json,os
+p=os.path.expanduser('~/DiaLab2/home/Library/Caches/SentryCrash/Dia/Data/CrashState.json')
+d=json.load(open(p)); d['crashedLastLaunch']=False; json.dump(d,open(p,'w'),indent=4)"
+rm -rf "$L/home/Library/Application Support/Dia/User Data/User Data"/*/Sessions   # see tools/lab2/launch.sh
+$C status >/dev/null 2>&1 || true
+# No labguard here: the window must draw, off the screen.
+open -g -n --env HOME="$L/home" --env CFFIXED_USER_HOME="$L/home" --env DIATWEAKS_DOMAIN=com.diapatches.lab2 --env DIAPATCH_FORCE_INIT=1 \
+  "$L/Dia.app" --args --user-data-dir="$L/home/Library/Application Support/Dia/User Data" --use-mock-keychain --enable-applescript-javascript
+for _ in $(seq 40); do $C status 2>/dev/null | grep -q '"connections"' && break; sleep 1; done
+sleep 4; /usr/bin/python3 "$here/setup.py" | tail -2
+W=$($C debug_call_on --index 0 --path windows.getAll --args '[{}]' | /usr/bin/python3 -c "import json,sys;print([w['id'] for w in json.load(sys.stdin) if w['width']>0][0])")
+$C debug_call_on --index 0 --path windows.update --args "[$W,{\"state\":\"normal\"}]" >/dev/null
+"$L/bin/h" '{"cmd":"labshow","offscreen":true}'
+sh "$here/scene.sh"

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Clears the lab2 crash flag, relaunches the lab2 Dia in the background, re-sends labquiet, and remakes the test tabs.
+# Clears the lab2 crash flag, relaunches the lab2 Dia in the background, re-sends labquiet and remakes the test tabs. Quit the lab2 Dia first with ~/DiaLab2/bin/quit.
 mkdir -p ~/DiaLab2/crash-reports
 mv ~/DiaLab2/home/Library/Caches/SentryCrash/Dia/Reports/*.json ~/DiaLab2/crash-reports/ 2>/dev/null
 /usr/bin/python3 - <<'PY'
@@ -8,4 +8,6 @@ p=os.path.expanduser('~/DiaLab2/home/Library/Caches/SentryCrash/Dia/Data/CrashSt
 d=json.load(open(p)); d['crashedLastLaunch']=False; json.dump(d,open(p,'w'),indent=4)
 PY
 ~/DiaLab2/bin/launch.sh; sleep 25; ~/DiaLab2/bin/h '{"cmd":"labquiet"}'; echo
+# The extension connects up to 30 s after the daemon starts. The first CLI call starts the daemon.
+for _ in $(seq 1 30); do ~/DiaLab2/bin/cli status 2>/dev/null | grep -q '"connections"' && break; sleep 3; done
 ~/DiaLab2/bin/setup-tabs 2>&1 | tail -2; ~/DiaLab2/bin/h '{"cmd":"labquiet"}' >/dev/null

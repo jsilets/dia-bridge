@@ -86,7 +86,7 @@ An unencodable reply (an `NSUUID`, an `ArcSessionID`) once crashed Dia, because 
 
 ## The second lab (lab2) and the hidden-space results, 2026-12-24
 
-`~/DiaLab2/Dia.app` is a second lab, separate from `~/DiaLab`. Its bundle id is `company.thebrowser.dia.lab2`, its home is `~/DiaLab2/home`, and its daemon listens on port 8767. The scripts are in `tools/lab2/`.
+`~/DiaLab2/Dia.app` is a second lab, separate from `~/DiaLab`. Its bundle id is `company.thebrowser.dia.lab2`, its home is `~/DiaLab2/home`, and its daemon listens on port 8767. The scripts are in `tools/lab2/`. The scripts use only lab2. `tools/readme-scene/stage` puts lab2 into the state of the README pictures.
 
 How lab2 starts with nothing on screen:
 
@@ -96,6 +96,8 @@ How lab2 starts with nothing on screen:
 - DiaTweaks runs only for the bundle id `company.thebrowser.dia` unless `DIAPATCH_FORCE_INIT=1` is set.
 - DiaTweaks keeps its crash state (`safe-mode.plist`) next to `DiaPatches.dylib`. That folder is shared with the real Dia. So lab2 loads its own copy, `~/DiaLab2/DiaPatches/DiaPatches.dylib`, through `install_name_tool -change`.
 - After a crash, the next launch waits on a hidden Sentry alert. Set `crashedLastLaunch` to false in `home/Library/Caches/SentryCrash/Dia/Data/CrashState.json` before you relaunch.
+- At each lab2 launch, Dia makes a new window and Chromium restores the old window of each profile with size 0. No Dia window owns that window. While it is open, every `tabGroups` call in that profile never returns, so `tab_open` and `groups_list` time out. `tools/lab2/launch.sh` removes Chromium's saved session (`Sessions`) before the launch, so Chromium restores nothing. Measured on 2026-12-28: `tabGroups.query` took 30 s (timeout) with such a window and 0 s without it. The real Dia did not show this after a relaunch.
+- Quit lab2 with `tools/lab2/quit`. It asks the core to quit Dia cleanly.
 - With `--use-mock-keychain`, Dia cannot read its encrypted tab store after a relaunch, so every tab is lost. `tools/lab2/setup-tabs` makes the test tabs again: 4 tabs in the shown space, then the scripting `move` puts 3 in the other space, where they sleep.
 - The core accepts the `.lab2` bundle id (`DPIsLab()`).
 

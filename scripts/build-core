@@ -28,7 +28,7 @@ clang -dynamiclib -fobjc-arc -fvisibility=hidden -O1 -arch arm64 -mmacosx-versio
 chmod 644 "$lib"
 codesign -f -s - "$lib" 2>/dev/null
 echo "$stamp $(basename "$lib")" > "$out/core.stamp"
-ls -t "$out"/core-*.dylib | tail -n +4 | xargs rm -f   # keep the 3 newest
+ls -t "$out"/core-*.dylib | tail -n +4 | tr '\n' '\0' | xargs -0 rm -f   # keep the 3 newest; the path has a space
 echo "built $(basename "$lib")"
 sock="$support/dia-browser-use/host.sock"
 if [ "$reload" = 1 ]; then
