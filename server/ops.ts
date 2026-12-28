@@ -299,6 +299,15 @@ async function centerOf(ctx: Ctx, tabId: number, backendNodeId: number) {
   return { x: (q[0] + q[2] + q[4] + q[6]) / 4, y: (q[1] + q[3] + q[5] + q[7]) / 4 };
 }
 
+// A tab in a space the user is not looking at has a viewport of 0x0, so a mouse event there hits nothing.
+// Give the page a viewport for the length of the click, then take it away again.
+async function withViewport<T>(ctx: Ctx, tabId: number, fn: () => Promise<T>): Promise<T> {
+  const v = (await cdp(ctx, tabId, "Page.getLayoutMetrics", {}).catch(() => null))?.cssLayoutViewport;
+  if (!v || (v.clientWidth > 0 && v.clientHeight > 0)) return fn();
+  await cdp(ctx, tabId, "Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 0, mobile: false });
+  try { return await fn(); } finally { await cdp(ctx, tabId, "Emulation.clearDeviceMetricsOverride", {}).catch(() => {}); }
+}
+
 async function mouseClick(ctx: Ctx, tabId: number, x: number, y: number, clickCount = 1) {
   await cdp(ctx, tabId, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
   await cdp(ctx, tabId, "Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount });
@@ -712,17 +721,22 @@ export const TOOLS: Tool[] = [
     input: { tabId: num("Tab"), intent }, required: ["tabId"], async run(ctx, a) {
       const tabId = needTab(a);
       const t = await getTab(ctx, tabId);
-      setLine(ctx, tabId, a.intent || `Reading ${hostOf(t.url)}`);
-      return snapshot(ctx, tabId);
+      if (!state.needs.has(tabId)) setLine(ctx, tabId, a.intent || `Reading ${hostOf(t.url)}`);
+      const text = await snapshot(ctx, tabId);
+      // A script or a key can also move the page to a sign-in or code step. Tell the agent here too.
+      const needsUser = await checkNeeds(ctx, tabId);
+      return needsUser ? `${text}\n\n${needsUser}` : text;
     } },
   { name: "click", description: "Click an element by ref from the latest snapshot. Trusted input, background tab, no real mouse.",
     input: { tabId: num("Tab"), ref: str("Ref like e5"), double: bool("Double click"), intent }, required: ["tabId", "ref"], async run(ctx, a) {
       const tabId = needTab(a);
       refuseIfNeeds(tabId);
       setLine(ctx, tabId, a.intent || `Clicking ${quoted(tabId, a.ref)}`);
-      const p = await centerOf(ctx, tabId, refNode(tabId, a.ref));
-      await pageCursor(ctx, tabId, "click", p);
-      await mouseClick(ctx, tabId, p.x, p.y, a.double ? 2 : 1);
+      await withViewport(ctx, tabId, async () => {
+        const p = await centerOf(ctx, tabId, refNode(tabId, a.ref));
+        await pageCursor(ctx, tabId, "click", p);
+        await mouseClick(ctx, tabId, p.x, p.y, a.double ? 2 : 1);
+      });
       await sleep(600);
       const needsUser = await checkNeeds(ctx, tabId);
       return needsUser ? { clicked: a.ref, needsUser } : `clicked ${a.ref}`;
@@ -756,7 +770,15 @@ export const TOOLS: Tool[] = [
       return `typed into ${a.ref}`;
     } },
   { name: "press", description: "Press a key in a tab: Enter, Tab, Escape, Backspace, arrows, PageUp, PageDown.",
-    input: { tabId: num("Tab"), key: str("Key name") }, required: ["tabId", "key"], async run(ctx, a) { await pressKey(ctx, needTab(a), a.key); return `pressed ${a.key}`; } },
+    input: { tabId: num("Tab"), key: str("Key name") }, required: ["tabId", "key"], async run(ctx, a) {
+      const tabId = needTab(a);
+      refuseIfNeeds(tabId);
+      await pressKey(ctx, tabId, a.key);
+      // Enter can submit a form, so the next page can ask for a code or a password.
+      await sleep(600);
+      const needsUser = await checkNeeds(ctx, tabId);
+      return needsUser ? { pressed: a.key, needsUser } : `pressed ${a.key}`;
+    } },
   { name: "scroll", description: "Scroll a tab by a number of pixels (positive is down), or bring a ref into view.",
     input: { tabId: num("Tab"), dy: num("Pixels down"), ref: str("Ref to scroll into view") }, required: ["tabId"], async run(ctx, a) {
       const tabId = needTab(a);

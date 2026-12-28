@@ -52,6 +52,7 @@ function tabsCall(path: string, args: any[]): any {
 
 let bigText: string | undefined;
 let pageAsks = "";                      // what the page's blocker check finds, such as "a password"
+let noViewport = false; // true: the tab is in a space the user is not looking at
 let focusedField = "email|email|email"; // type|autocomplete|name of the focused field
 function cdpCall(tabId: number, method: string, params: any) {
   cdpLog.push({ tabId, method, params });
@@ -66,6 +67,7 @@ function cdpCall(tabId: number, method: string, params: any) {
     { role: { value: "button" }, name: { value: "Submit" }, backendDOMNodeId: 42 },
     { role: { value: "generic" }, name: { value: "" }, ignored: true },
   ] };
+  if (method === "Page.getLayoutMetrics") return { cssLayoutViewport: noViewport ? { clientWidth: 0, clientHeight: 0 } : { clientWidth: 1000, clientHeight: 800 } };
   if (method === "DOM.getBoxModel") return { model: { content: [100, 200, 140, 200, 140, 220, 100, 220] } };
   return {};
 }
@@ -642,4 +644,51 @@ test("the toolbar list shows a tab that needs the user before the tabs that do n
     await callTool("tab_close", { tabId: busy.tabId }, "claude-code");
     await callTool("tab_close", { tabId: needs.tabId }, "codex-mcp-client");
   }
+});
+
+test("click in a tab with no viewport gives the page one for the click, then takes it away", async () => {
+  await callTool("snapshot", { tabId: 2 });
+  noViewport = true;
+  cdpLog.length = 0;
+  try {
+    expect(await callTool("click", { tabId: 2, ref: "e2" })).toBe("clicked e2");
+  } finally { noViewport = false; }
+  const at = (m: string, type?: string) => cdpLog.findIndex(c => c.method === m && (!type || c.params.type === type));
+  expect(cdpLog[at("Emulation.setDeviceMetricsOverride")].params).toMatchObject({ width: 1280, height: 900 });
+  expect(at("Emulation.setDeviceMetricsOverride")).toBeLessThan(at("Input.dispatchMouseEvent", "mousePressed"));
+  expect(at("Input.dispatchMouseEvent", "mouseReleased")).toBeLessThan(at("Emulation.clearDeviceMetricsOverride"));
+});
+
+test("click in a tab with a viewport does not change it", async () => {
+  await callTool("snapshot", { tabId: 2 });
+  cdpLog.length = 0;
+  expect(await callTool("click", { tabId: 2, ref: "e2" })).toBe("clicked e2");
+  expect(cdpLog.some(c => c.method.startsWith("Emulation."))).toBe(false);
+});
+
+test("Enter that moves the page to a code step marks the tab as needing the user", async () => {
+  const { tabId } = await callTool("tab_open", { url: "https://cloud.test/settings" }, "codex-mcp-client");
+  pageAsks = "a one-time code";
+  try {
+    const r = await callTool("press", { tabId, key: "Enter" }, "codex-mcp-client");
+    expect(r.needsUser).toContain("The page asks for a one-time code");
+    expect((await callTool("status")).lines[tabId]).toEqual({ agent: "Codex", line: "Needs your one-time code", needsYou: true });
+    await expect(callTool("press", { tabId, key: "Enter" }, "codex-mcp-client")).rejects.toThrow("call wait_for_user");
+  } finally { pageAsks = ""; }
+  expect(await callTool("wait_for_user", { tabId, timeoutSec: 10 }, "codex-mcp-client")).toBe("the user is done; continue");
+  await callTool("tab_close", { tabId }, "codex-mcp-client");
+});
+
+test("snapshot of a page that asks for a password tells the agent, and keeps the tab's line", async () => {
+  const { tabId } = await callTool("tab_open", { url: "https://app.test/" }, "claude-code");
+  pageAsks = "a password";
+  try {
+    const snap = await callTool("snapshot", { tabId }, "claude-code");
+    expect(snap).toContain('[e2] button "Submit"');
+    expect(snap).toContain("The page asks for a password");
+    await callTool("snapshot", { tabId }, "claude-code");
+    expect((await callTool("status")).lines[tabId].line).toBe("Needs your password");
+  } finally { pageAsks = ""; }
+  expect(await callTool("wait_for_user", { tabId, timeoutSec: 10 }, "claude-code")).toBe("the user is done; continue");
+  await callTool("tab_close", { tabId }, "claude-code");
 });
