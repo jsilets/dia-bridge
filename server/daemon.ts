@@ -106,7 +106,9 @@ async function route(cmd: string, arg: any, timeoutMs: number): Promise<any> {
   const q = cmd === "call" ? (arg as [string, any[]])[1]?.[0] : undefined;
   const current = path === "tabs.query" && (q?.lastFocusedWindow || q?.currentWindow);
   if (MERGED.has(path) && !current) {
-    const parts = await Promise.all(cs.map(c => send(c, cmd, arg, timeoutMs).then(r => (learn(c, path, r), r as any[]), () => [] as any[])));
+    // One profile that does not answer must not hold the answer of the others. Measured in the lab: tabGroups.query
+    // never returns in a profile that has a Chromium window no Dia window owns.
+    const parts = await Promise.all(cs.map(c => send(c, cmd, arg, Math.min(timeoutMs, 5000)).then(r => (learn(c, path, r), r as any[]), () => [] as any[])));
     return parts.flat();
   }
   let c: Conn | undefined;

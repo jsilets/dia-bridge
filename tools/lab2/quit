@@ -1,0 +1,5 @@
+#!/bin/sh
+# Quits the lab2 Dia cleanly and waits until it is gone. Do not use pkill: the real Dia has the same process name.
+~/DiaLab2/bin/h '{"cmd":"labdo","op":"quit"}' >/dev/null
+for _ in $(seq 1 20); do pgrep -f "DiaLab2/Dia.app/Contents/MacOS" >/dev/null || exit 0; sleep 1; done
+echo "the lab2 Dia still runs" >&2; exit 1
