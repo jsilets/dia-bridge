@@ -4,7 +4,7 @@
 //  - <support>/daemon.sock       MCP servers and the CLI send tool calls here (mode 0600)
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { DAEMON_SOCK, EXT_PORT, SUPPORT } from "./paths";
-import { onExtEvent, panelList, state, stopTab, takeOver, TOOL_BY_NAME, type Ext } from "./ops";
+import { groupShownSpaceTabs, onExtEvent, panelList, state, stopTab, takeOver, TOOL_BY_NAME, type Ext } from "./ops";
 
 type Conn = { ws: any; version: string; id: string };
 const conns = new Set<Conn>();
@@ -209,6 +209,14 @@ setInterval(async () => {
     c.ws.send(JSON.stringify({ id, cmd: "version" }));
   }
 }, 2000);
+
+// An agent's tabs in a hidden space get the agent's group when the user shows that space.
+let grouping = false;
+setInterval(async () => {
+  if (grouping || !ext.connected()) return;
+  grouping = true;
+  try { await groupShownSpaceTabs(ext); } catch {} finally { grouping = false; }
+}, 1500);
 
 // ---------- toolbar icon ----------
 // The toolbar icon has two states: "inuse" while any agent holds a tab (also while it waits for the
