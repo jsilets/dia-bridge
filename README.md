@@ -1,10 +1,10 @@
 # dia-browser-use
 
-dia-browser-use lets Claude Code, Codex and any other MCP agent use your [Dia](https://www.diabrowser.com) browser. Agents fill in forms, change settings in dashboards that have no API, test a flow in your product and move data from one site to another. They work in your real tabs, in any space, in the background. Dia shows what each agent does.
+dia-browser-use lets AI agents work in your [Dia](https://www.diabrowser.com) browser, alongside you. It works with Claude Code, Codex and any other MCP agent. Agents fill in forms, change settings in dashboards that have no API, test a flow in your product and move data from one site to another. Several agents work at the same time, in your real tabs and in any space, while you use Dia yourself. Dia shows what each agent does.
 
 ![Dia with two agents at work. Claude fills in a store listing and an ideas board in your tabs, and reads Reddit in its own tabs. Codex changes deploy settings and tests a signup flow. The toolbar list shows that a tab in the Personal space needs your password.](https://github.com/user-attachments/assets/d6a65f86-b72d-4173-8d98-b5ca0bb7d9ea)
 
-- **It works in the background.** Dia never comes to the front, and the cursor never moves. You keep working in Dia or in another app.
+- **Agents work alongside you.** Several agents work at the same time, each in its own tabs. Dia never comes to the front, and the cursor never moves, so you keep working in Dia or in another app.
 - **It uses your own tabs.** An agent can act on a tab you already have open. It puts the tab back when it is done.
 - **It works in any space.** An agent can work in a space you are not looking at. The toolbar list groups the tabs by space, so you see the work in every space.
 - **Dia shows the work.** Each agent gets a group in the sidebar. Each tab says what the agent does now, such as "Filling in What's new". A check mark shows when the agent is done.
