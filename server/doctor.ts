@@ -91,7 +91,7 @@ function daemonCall(tool: string, timeoutMs = 5000): Promise<any> {
   });
 }
 
-type Line = { ok: boolean | "warn"; what: string; detail?: string; fix?: string };
+type Line = { ok: boolean | "warn" | "info"; what: string; detail?: string; fix?: string };
 
 export async function doctor(): Promise<{ ok: boolean; lines: Line[] }> {
   const L: Line[] = [];
@@ -150,12 +150,13 @@ export async function doctor(): Promise<{ ok: boolean; lines: Line[] }> {
       "A Dia update changed a private type. See \"Dia updates\" in docs/dia-internals.md.");
   }
 
-  // MCP registration, for each client that is installed.
+  // MCP registration, for each client that is installed. A client without the server is a normal setup:
+  // the user may register it in another client. So it is a status line, not a warning.
   const mcp = join(REPO, "server/mcp.ts");
   for (const [client, cmd] of [["Claude Code", ["claude", "mcp", "get", "dia-bridge"]], ["Codex", ["codex", "mcp", "get", "dia-bridge"]]] as const) {
     if (!which(cmd[0])) continue;
     const r = run([...cmd]);
-    add(r.ok ? true : "warn", `${client} has the MCP server`, r.ok ? undefined : "not registered", "Run: scripts/install (it registers the MCP server)");
+    add(r.ok ? true : "info", `${client} has the MCP server`, r.ok ? undefined : "not registered", `To use dia-bridge in ${client}, run: scripts/install`);
     if (r.ok && !r.out.includes(mcp)) L[L.length - 1] = { ok: "warn", what: `${client} has the MCP server`, detail: "it points at another copy of dia-bridge", fix: `Run: ${cmd[0]} mcp remove dia-bridge, then scripts/install` };
   }
   return { ok: L.every(l => l.ok !== false), lines: L };
@@ -164,7 +165,7 @@ export async function doctor(): Promise<{ ok: boolean; lines: Line[] }> {
 export async function printDoctor() {
   const { ok, lines } = await doctor();
   for (const l of lines) {
-    console.log(`${l.ok === true ? "ok  " : l.ok === "warn" ? "warn" : "FAIL"}  ${l.what}${l.detail ? `: ${l.detail}` : ""}`);
+    console.log(`${l.ok === true ? "ok  " : l.ok === "warn" ? "warn" : l.ok === "info" ? "info" : "FAIL"}  ${l.what}${l.detail ? `: ${l.detail}` : ""}`);
     if (l.ok !== true && l.fix) console.log(`      ${l.fix}`);
   }
   return ok;
