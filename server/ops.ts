@@ -239,7 +239,7 @@ export function onExtEvent(ev: any) {
     state.refs.delete(ev.tabId);
     if (ev.reason === "canceled_by_user") state.stopped = { at: Date.now() };
   }
-  if (ev.event === "tabRemoved") { state.attached.delete(ev.tabId); state.refs.delete(ev.tabId); state.work.delete(ev.tabId); state.lines.delete(ev.tabId); clearRowTimers(ev.tabId); contentIds.delete(ev.tabId); diaTabIds.delete(ev.tabId); state.needs.delete(ev.tabId); state.refNames.delete(ev.tabId); }
+  if (ev.event === "tabRemoved") { state.attached.delete(ev.tabId); state.refs.delete(ev.tabId); state.work.delete(ev.tabId); state.lines.delete(ev.tabId); clearRowTimers(ev.tabId); contentIds.delete(ev.tabId); diaTabIds.delete(ev.tabId); state.needs.delete(ev.tabId); state.refNames.delete(ev.tabId); groupFailed.delete(ev.tabId); }
 }
 
 async function waitLoaded(ctx: Ctx, tabId: number, timeoutMs = 15000) {
@@ -377,6 +377,37 @@ async function startWork(ctx: Ctx, tabId: number) {
   await sleep(250);  // let Dia lay out the renamed group before its menu is read
   rec.icon = await setGroupIcon(ctx, tabId);
   return rec;
+}
+
+// A tab that an agent works on in a space the user does not see has no Chrome group (see openInSpace).
+// When the user shows that space, the daemon gives the tab the agent's group, as in the shown space.
+// The space must still be shown just before the group call: a group moves a tab out of a hidden space.
+const groupFailed = new Set<number>();
+export async function groupShownSpaceTabs(ext: Ext) {
+  const waiting = [...state.work].filter(([id, r]) => r.agentGroup < 0 && r.space && (r.mode === "opened" || r.mode === "inspace") && !groupFailed.has(id) && !state.taken.has(id));
+  if (!waiting.length || !(await hostAvailable())) return 0;
+  let n = 0;
+  for (const [tabId, rec] of waiting) {
+    const shown = new Set((await spaceTabs()).filter((s: any) => s.shown).map((s: any) => s.space));
+    if (!shown.has(rec.space) || state.work.get(tabId) !== rec) continue;
+    const ctx = { ext, agent: rec.agent };
+    try {
+      const tab = await getTab(ctx, tabId);
+      if (rec.mode === "opened") {
+        rec.agentGroup = await agentGroupFor(ctx, tabId, tab.windowId);
+        rec.windowId = tab.windowId; rec.index = tab.index;
+      } else {
+        // The user's own tab: the same group that work_on_tab gives it, so finish puts the tab back.
+        state.work.delete(tabId);
+        (await startWork(ctx, tabId)).space = rec.space;
+      }
+      n++;
+    } catch {
+      groupFailed.add(tabId);
+      if (!state.work.has(tabId)) state.work.set(tabId, rec);
+    }
+  }
+  return n;
 }
 
 // mark "done" shows Dia's done check on the row. "clear" removes every agent signal: the user took the tab back.
@@ -517,7 +548,7 @@ async function openInSpace(ctx: Ctx, a: any) {
     await call(ctx, "tabs.update", r.tabId, { autoDiscardable: false });
     // No Chrome group here. Dia keeps Chrome groups in the space that the user sees, so tabs.group moves
     // the tab out of its hidden space (measured on Dia 1.63: into the shown space, or into the agent window).
-    // The row line marks the tab as the agent's.
+    // The row line marks the tab as the agent's. groupShownSpaceTabs adds the group when the user shows the space.
     state.work.set(r.tabId, { agent: ctx.agent, mode: "opened", originalGroup: -1, index: tab.index, windowId: tab.windowId, agentGroup: -1, space: a.space });
     const done = await waitLoaded(ctx, r.tabId);
     const needsUser = await checkNeeds(ctx, r.tabId);

@@ -434,14 +434,15 @@ test("a row command refuses when Dia has no tab for the Chromium tab", async () 
 // Dia's own tab ids are strings. A pane gets a Chromium page (tabSessionID) on the second look after
 // bgtab, as Dia loads a background tab a moment later. The Chromium window of Second is 12.
 function fakeStore() {
+  const shown: Record<string, boolean> = { Work: true, Second: false };
   const second = [{ id: "SLEEP-1", url: "https://sleep.test/", panes: [{ pane: "OLD-P", tabSessionID: null as number | null }] }];
   let looks = 0, n = 0;
   const find = (id: string) => second.find(t => t.id === id);
   const handler = (req: any): any => {
     switch (req.cmd) {
       case "spacetabs": return [
-        { window: "WIN-A", space: "Work", shown: true, windowNumber: 1, tabs: tabs.filter(t => t.windowId === 9).map(t => ({ id: `DIA-${t.id}`, url: t.url })) },
-        { window: "WIN-A", space: "Second", shown: false, windowNumber: 1, tabs: second.map(t => ({ id: t.id, url: t.url, pinned: false, favorite: false })) }];
+        { window: "WIN-A", space: "Work", shown: shown.Work, windowNumber: 1, tabs: tabs.filter(t => t.windowId === 9).map(t => ({ id: `DIA-${t.id}`, url: t.url })) },
+        { window: "WIN-A", space: "Second", shown: shown.Second, windowNumber: 1, tabs: second.map(t => ({ id: t.id, url: t.url, pinned: false, favorite: false })) }];
       case "bgtab": {
         const id = `CARRIER-${++n}`, pane = `PANE-${n}`;
         second.splice(req.index, 0, { id, url: req.url, panes: [{ pane, tabSessionID: null }] });
@@ -473,7 +474,9 @@ function fakeStore() {
     }
     return undefined;
   };
-  return { second, handler };
+  // The user shows a space: the window shows that one and hides the other.
+  const show = (space: "Work" | "Second") => { shown.Work = space === "Work"; shown.Second = space === "Second"; };
+  return { second, handler, show };
 }
 
 test("open_in_space wakes a sleeping tab of a hidden space in place, with no extra row and no space switch", async () => {
@@ -547,6 +550,44 @@ test("work_on_tab on the user's tab in a hidden space keeps it in its space, out
     expect(store.second.map(t => t.id)).toEqual(["SLEEP-1"]);
   } finally { host.stop(true); }
 });
+async function groupOf(tabId: number, timeoutMs = 4000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) { const g = tabs.find(t => t.id === tabId)?.groupId ?? -1; if (g >= 0) return g; await Bun.sleep(100); }
+  return -1;
+}
+
+test("an agent's new tab in a hidden space gets the agent's group only when the user shows that space", async () => {
+  const store = fakeStore();
+  const host = startFakeHost(store.handler);
+  try {
+    const r = await callTool("open_in_space", { space: "Second", url: "https://later.test/" }, "claude-code");
+    // While the space is hidden, no group: a group would move the tab out of its space.
+    expect(await groupOf(r.tabId, 2500)).toBe(-1);
+    store.show("Second");
+    const g = await groupOf(r.tabId);
+    expect(g).toBeGreaterThanOrEqual(0);
+    expect((await callTool("groups_list", {}, "claude-code")).find((x: any) => x.groupId === g)).toMatchObject({ title: "Claude" });
+    // The tab is now an ordinary agent tab: finish leaves it open in its group.
+    expect((await callTool("finish", { tabId: r.tabId }, "claude-code"))[0].restored).toBe("left the agent's tab open in its group");
+    expect(tabs.find(t => t.id === r.tabId)!.groupId).toBe(g);
+  } finally { store.show("Work"); host.stop(true); }
+});
+
+test("the user's tab that an agent works on in a hidden space gets the agent's group when shown, and finish takes it away", async () => {
+  const store = fakeStore();
+  const host = startFakeHost(store.handler);
+  try {
+    const r = await callTool("open_in_space", { diaTabId: "SLEEP-1" }, "codex");
+    expect(await groupOf(r.tabId, 2000)).toBe(-1);
+    store.show("Second");
+    const g = await groupOf(r.tabId);
+    expect(g).toBeGreaterThanOrEqual(0);
+    expect((await callTool("groups_list", {}, "codex")).find((x: any) => x.groupId === g)).toMatchObject({ title: "Codex" });
+    expect((await callTool("finish", { tabId: r.tabId }, "codex"))[0].restored).toBe("ungrouped, back at its old place");
+    expect(tabs.find(t => t.id === r.tabId)!.groupId).toBe(-1);
+  } finally { store.show("Work"); host.stop(true); }
+});
+
 // ---- the toolbar list: the user takes a tab back ----
 
 test("Stop in the toolbar list ends the agent's work, keeps the tab, and refuses the agent after", async () => {
